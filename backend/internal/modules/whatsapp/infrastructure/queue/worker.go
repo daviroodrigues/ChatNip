@@ -467,6 +467,9 @@ func permanentErrorCode(err error) (string, bool) {
 		strings.Contains(msg, "no LID found") {
 		return "RECIPIENT_NOT_ON_WHATSAPP", true
 	}
+	if strings.Contains(msg, "message recipient must be a user JID with no device part") {
+		return "INVALID_RECIPIENT_JID", true
+	}
 	return "", false
 }
 

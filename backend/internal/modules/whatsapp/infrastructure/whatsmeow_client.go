@@ -114,8 +114,19 @@ func (w *WhatsMeowAdapter) RegisterHandler(handler domain.EventHandler) {
 	})
 }
 
-func (w *WhatsMeowAdapter) SendPresence(ctx context.Context, jidStr string, state string) error {
+func parseRecipientJID(jidStr string) (types.JID, error) {
 	jid, err := types.ParseJID(jidStr)
+	if err != nil {
+		return types.JID{}, err
+	}
+	if jid.Server == types.DefaultUserServer || jid.Server == types.HiddenUserServer {
+		return jid.ToNonAD(), nil
+	}
+	return jid, nil
+}
+
+func (w *WhatsMeowAdapter) SendPresence(ctx context.Context, jidStr string, state string) error {
+	jid, err := parseRecipientJID(jidStr)
 	if err != nil {
 		return err
 	}
@@ -151,7 +162,7 @@ func (w *WhatsMeowAdapter) SendGlobalPresence(ctx context.Context, available boo
 }
 
 func (w *WhatsMeowAdapter) SendMessage(ctx context.Context, jidStr string, input domain.TextMessageInput) (string, error) {
-	jid, err := types.ParseJID(jidStr)
+	jid, err := parseRecipientJID(jidStr)
 	if err != nil {
 		return "", err
 	}
@@ -175,7 +186,7 @@ func (w *WhatsMeowAdapter) SendMessage(ctx context.Context, jidStr string, input
 }
 
 func (w *WhatsMeowAdapter) EditMessage(ctx context.Context, jidStr string, messageID string, newText string) (string, error) {
-	jid, err := types.ParseJID(jidStr)
+	jid, err := parseRecipientJID(jidStr)
 	if err != nil {
 		return "", err
 	}
@@ -190,13 +201,13 @@ func (w *WhatsMeowAdapter) EditMessage(ctx context.Context, jidStr string, messa
 }
 
 func (w *WhatsMeowAdapter) SendReaction(ctx context.Context, jidStr string, senderJIDStr string, messageID string, reaction string) (string, error) {
-	jid, err := types.ParseJID(jidStr)
+	jid, err := parseRecipientJID(jidStr)
 	if err != nil {
 		return "", err
 	}
 	var senderJID types.JID
 	if senderJIDStr != "" {
-		senderJID, _ = types.ParseJID(senderJIDStr)
+		senderJID, _ = parseRecipientJID(senderJIDStr)
 	}
 	reactionMsg := w.client.BuildReaction(jid, senderJID, types.MessageID(messageID), reaction)
 	resp, err := w.client.SendMessage(ctx, jid, reactionMsg)
@@ -207,13 +218,13 @@ func (w *WhatsMeowAdapter) SendReaction(ctx context.Context, jidStr string, send
 }
 
 func (w *WhatsMeowAdapter) RevokeMessage(ctx context.Context, jidStr string, senderJIDStr string, messageID string) (string, error) {
-	jid, err := types.ParseJID(jidStr)
+	jid, err := parseRecipientJID(jidStr)
 	if err != nil {
 		return "", err
 	}
 	var senderJID types.JID
 	if senderJIDStr != "" {
-		senderJID, _ = types.ParseJID(senderJIDStr)
+		senderJID, _ = parseRecipientJID(senderJIDStr)
 	}
 	revokeMsg := w.client.BuildRevoke(jid, senderJID, types.MessageID(messageID))
 	resp, err := w.client.SendMessage(ctx, jid, revokeMsg)
@@ -224,7 +235,7 @@ func (w *WhatsMeowAdapter) RevokeMessage(ctx context.Context, jidStr string, sen
 }
 
 func (w *WhatsMeowAdapter) SendMedia(ctx context.Context, jidStr string, input domain.MediaMessageInput) (string, error) {
-	jid, err := types.ParseJID(jidStr)
+	jid, err := parseRecipientJID(jidStr)
 	if err != nil {
 		return "", err
 	}
@@ -393,7 +404,7 @@ func (w *WhatsMeowAdapter) SendMedia(ctx context.Context, jidStr string, input d
 }
 
 func (w *WhatsMeowAdapter) MarkAsRead(ctx context.Context, jidStr string, msgID string) error {
-	jid, err := types.ParseJID(jidStr)
+	jid, err := parseRecipientJID(jidStr)
 	if err != nil {
 		return err
 	}

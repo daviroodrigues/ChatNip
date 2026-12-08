@@ -74,3 +74,29 @@ func TestMapMessageEvent_IncludesSenderAndPhone(t *testing.T) {
 		}
 	})
 }
+
+func TestParseRecipientJID_StripsDevicePart(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{name: "lid with device part", in: "184220307726574:90@lid", want: "184220307726574@lid"},
+		{name: "pn with device part", in: "553499998888:1@s.whatsapp.net", want: "553499998888@s.whatsapp.net"},
+		{name: "pn without device part", in: "553499998888@s.whatsapp.net", want: "553499998888@s.whatsapp.net"},
+		{name: "group jid unchanged", in: "120363025000000000@g.us", want: "120363025000000000@g.us"},
+		{name: "newsletter jid unchanged", in: "120363025000000000@newsletter", want: "120363025000000000@newsletter"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := parseRecipientJID(tc.in)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got.String() != tc.want {
+				t.Fatalf("got %q, want %q", got.String(), tc.want)
+			}
+		})
+	}
+}
