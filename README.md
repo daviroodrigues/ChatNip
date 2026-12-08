@@ -44,7 +44,7 @@ O projeto foi desenhado com foco em previsibilidade operacional, segurança e is
 - **Perímetro Único (Single-Edge Nginx):** `chatnip-nginx` é o único contêiner com `ports:` mapeadas para o host; `chatnip-core`, `chatnip-backup` e serviços auxiliares operam em rede Docker isolada (`chatnip-network`).
 - **Isolamento de Egressão por Sessão:** Conexões com o WhatsApp exigem `proxy_url` explícita no login e suportam rotação e validação em tempo de execução (`PUT /api/v1/proxy`, `POST /api/v1/proxy/validate`).
 - **HSEM v3.1 (Bio-Emulação):** Serialização por sessão (`SessionSerializer` + `SessionGate` com preempção de *fast-lane*), agrupamento de rajadas e simulação estocástica de leitura, digitação e presença por persona (`PADRAO`, `APRESSADO`, `METICULOSO`, `DISTRAIDO`). Veja a especificação em [`backend/docs/guides/hsem.md`](backend/docs/guides/hsem.md).
-- **Pipeline AMQP com Priorização e DLQ:** Filas separadas para baixa latência (`whatsapp_fast_lane`) e fluxo padrão (`whatsapp_standard_lane`), criação de grupos (`whatsapp_group_create`) e *Dead Letter Exchange* (`whatsapp_dlx`).
+- **Pipeline AMQP com Priorização e DLQ:** Filas separadas por nível de prioridade (tempo real, interativo e em lote), criação assíncrona de grupos e *Dead Letter Exchange* (`whatsapp_dlx`).
 - **Segurança & Criptografia:**
   - Separação entre chave administrativa mestre (`X-Internal-Key`) e chaves de clientes (`X-API-Key` no formato `cn_live_*`).
   - Chaves de API exibidas apenas uma vez na criação e armazenadas com hash **Argon2id**.
@@ -244,7 +244,7 @@ curl -s -X POST http://localhost:80/api/v1/login \
 
 ## Referência da API
 
-A documentação interativa **Swagger / OpenAPI** fica disponível em `/docs` ou `/swagger/index.html` através do Nginx.
+A documentação completa e interativa (**Swagger / OpenAPI**) fica disponível em `/docs` ou `/swagger/index.html` através do Nginx.
 
 ### Rotas no Nginx
 
@@ -254,87 +254,24 @@ A documentação interativa **Swagger / OpenAPI** fica disponível em `/docs` ou
 | `/docs` / `/swagger/` | Documentação interativa Swagger UI |
 | `/health` | Healthcheck da API e conexão SQLite |
 | `/chatnip/` | Alias de proxy reverso com suporte a WebSocket/streaming |
-| `/rabbitmq/` | Console de gerenciamento do RabbitMQ *(apenas dev, `host.docker.internal:15672`)* |
+| `/rabbitmq/` | Console de gerenciamento do RabbitMQ *(apenas dev)* |
 
-### Principais Endpoints
+### Capacidades da API
 
-<details>
-<summary><strong>Auth (X-Internal-Key)</strong></summary>
-
-| Método | Endpoint | Descrição |
-| :---: | --- | --- |
-| `POST` | `/api/v1/auth/keys` | Cria uma nova `X-API-Key` |
-| `GET` | `/api/v1/auth/keys` | Lista chaves cadastradas (mascaradas) |
-| `DELETE` | `/api/v1/auth/keys/{id}` | Revoga uma chave pelo ID |
-
-</details>
-
-<details>
-<summary><strong>Sessões & Proxy (X-API-Key)</strong></summary>
-
-| Método | Endpoint | Descrição |
-| :---: | --- | --- |
-| `POST` | `/api/v1/login` | Inicia sessão com `proxy_url` obrigatória e retorna QR Code |
-| `POST` | `/api/v1/login/pair-code` | Pareamento via código de 8 dígitos |
-| `POST` | `/api/v1/logout` | Encerra e desconecta a sessão |
-| `GET` | `/api/v1/status` | Consulta status de uma sessão |
-| `GET` | `/api/v1/sessions` | Lista todas as sessões ativas |
-| `PUT` | `/api/v1/proxy` | Atualiza o proxy da sessão em tempo de execução |
-| `POST` | `/api/v1/proxy/validate` | Valida conectividade de uma URL de proxy |
-
-</details>
-
-<details>
-<summary><strong>Mensagens & Status (X-API-Key)</strong></summary>
-
-| Método | Endpoint | Descrição |
-| :---: | --- | --- |
-| `POST` | `/api/v1/send` | Envia mensagens (texto, imagem, áudio, vídeo, documento, etc.) |
-| `POST` | `/api/v1/sendGroupMessage` | Envio de mensagens para grupos |
-| `POST` | `/api/v1/messages/edit` | Edita mensagem de texto enviada |
-| `POST` | `/api/v1/messages/reaction` | Adiciona ou remove reação com emoji |
-| `POST` | `/api/v1/messages/revoke` | Apaga mensagem para todos |
-| `POST` | `/api/v1/messages/read` | Envia recibo de leitura |
-| `POST` | `/api/v1/status/send` | Publica Status / Stories |
-
-</details>
-
-<details>
-<summary><strong>Grupos, Contatos, Chats & Canais (X-API-Key)</strong></summary>
-
-- **Grupos:** `POST/GET /api/v1/groups`, `GET /api/v1/groups/{jid}`, `PUT /api/v1/groups/{jid}/name|topic|photo|settings/info`, `DELETE /api/v1/groups/{jid}/photo`, `PUT /api/v1/groups/settings/messages`, `POST /api/v1/groups/{jid}/participants|leave|invite/revoke`, `GET /api/v1/groups/{jid}/invite`, `GET /api/v1/groups/invites/{code}`, `POST /api/v1/groups/join|join-invite`.
-- **Contatos, Chats & Bloqueio:** `POST /api/v1/contacts/check|resolve`, `GET /api/v1/contacts`, `GET /api/v1/contacts/{jid}/info`, `PUT /api/v1/chats/{jid}/pin|mute|archive`, `DELETE /api/v1/chats/{jid}`, `GET/POST /api/v1/blocklist`.
-- **Canais (Newsletters):** `POST/GET /api/v1/channels`, `POST /api/v1/channels/{jid}/send|follow|unfollow`.
-
-</details>
+- **Autenticação:** criação, listagem e revogação de chaves de acesso (`X-Internal-Key` / `X-API-Key`).
+- **Sessões & Proxy:** pareamento via QR Code ou *pair code*, consulta de status, listagem multi-tenant e validação/rotação de proxy em tempo de execução.
+- **Mensagens & Status:** envio de texto e mídia (imagem, áudio/PTT, vídeo, documento, sticker), edição, reação, revogação, recibo de leitura e publicação de Status.
+- **Grupos, Contatos & Canais:** criação e gestão completa de grupos, verificação/resolução de números no WhatsApp, gerenciamento de chats (fixar, silenciar, arquivar, blocklist) e publicação em Canais (Newsletters).
 
 ---
 
 ## Mensageria & Eventos (RabbitMQ)
 
-O serviço declara as exchanges `whatsapp_events` (`topic`) e `whatsapp_dlx` (`direct`, routing key `msg.failed`).
+O ChatNip utiliza a exchange `whatsapp_events` (`topic`) para receber comandos de envio e distribuir eventos recebidos do WhatsApp em tempo real, com suporte a *Dead Letter Exchange* (`whatsapp_dlx`) para falhas definitivas.
 
-### Filas Consumidas (Comandos)
-
-| Fila | Routing Key | Workers | Prefetch | Uso |
-| --- | --- | :---: | :---: | --- |
-| `whatsapp_fast_lane` | `msg.send.priority` | 15 | 10 | Envios prioritários de baixa latência |
-| `whatsapp_standard_lane` | `msg.send.normal` | 3 | 1 | Envios padrão serializados |
-| `whatsapp_group_create` | `group.create` | 2 | - | Criação assíncrona de grupos |
-
-### Eventos Publicados (`whatsapp_events`)
-
-| Routing Key | Descrição |
-| --- | --- |
-| `whatsapp.message.received` | Mensagens recebidas (texto, mídia, áudio, stickers) — vinculada à fila `whatsapp_incoming_messages` |
-| `whatsapp.message.sent` | Confirmação de despacho de mensagem enviada |
-| `whatsapp.message.status` | Recibos de entrega e leitura (`DELIVERED`, `READ`, `PLAYED`) |
-| `whatsapp.message.failed` | Falha definitiva após esgotar retentativas |
-| `whatsapp.message.undecryptable` | Falha de decriptação do Signal Protocol |
-| `whatsapp.chat.presence` | Atualizações de presença em tempo real (`composing`, `recording`) |
-| `whatsapp.call.received` | Chamada de voz ou vídeo recebida |
-| `whatsapp.call.terminated` | Chamada encerrada |
-| `whatsapp.group.updated` | Alterações de metadados ou participantes de grupos |
+- **Comandos de Entrada:** filas dedicadas para envios prioritários (`whatsapp_fast_lane`), interativos (`whatsapp_interactive_lane`), padrão (`whatsapp_standard_lane`) e criação de grupos (`whatsapp_group_create`).
+- **Eventos Publicados:** mensagens recebidas (`whatsapp.message.received`), progresso de mídia (`whatsapp.message.media_updated`), ciclo de envio (`sending`, `sent`, `failed`), recibos de entrega/leitura (`whatsapp.message.status`), presença em chat, chamadas, alterações de grupo e falhas de decriptação.
+- **Ingestão de Mídia:** quando `BACKEND_API_URL` está configurada, mídias recebidas são enviadas diretamente para URLs pré-assinadas fornecidas pela aplicação consumidora, evitando tráfego binário no broker.
 
 ---
 
