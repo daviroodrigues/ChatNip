@@ -19,6 +19,7 @@ type mockMessenger struct {
 	lastText       string
 	lastReaction   string
 	lastMarkReadID string
+	lastQuotedID   string
 	availableState bool
 	presences      []string
 }
@@ -38,6 +39,7 @@ func (m *mockMessenger) SendGlobalPresence(ctx context.Context, available bool) 
 func (m *mockMessenger) SendMessage(ctx context.Context, jid string, input whatsappDomain.TextMessageInput) (string, error) {
 	m.lastAction = "send_text"
 	m.lastText = input.Text
+	m.lastQuotedID = input.QuotedMsgID
 	return "msg_123", nil
 }
 
@@ -168,6 +170,24 @@ func TestHSEMExecutor_Actions(t *testing.T) {
 	}
 	if mock.lastMarkReadID != "received_msg_id" {
 		t.Errorf("expected lastMarkReadID to be received_msg_id, got %s", mock.lastMarkReadID)
+	}
+
+	batchReadPayload := whatsappDomain.SendMessagePayload{
+		SessionID:      "sess_1",
+		RemoteJID:      "5511999999999@s.whatsapp.net",
+		BatchReadMsgID: "batch_latest_msg_id",
+		QuotedMsgID:    "specific_quoted_msg_id",
+		Text:           "Resposta com citação",
+	}
+	_, err = executor.Execute(ctx, mock, readPlan, batchReadPayload, nil)
+	if err != nil {
+		t.Fatalf("unexpected error on batch read + quote: %v", err)
+	}
+	if mock.lastMarkReadID != "batch_latest_msg_id" {
+		t.Errorf("expected lastMarkReadID to be batch_latest_msg_id, got %s", mock.lastMarkReadID)
+	}
+	if mock.lastQuotedID != "specific_quoted_msg_id" {
+		t.Errorf("expected lastQuotedID to remain specific_quoted_msg_id, got %s", mock.lastQuotedID)
 	}
 
 	explicitReadPayload := whatsappDomain.SendMessagePayload{

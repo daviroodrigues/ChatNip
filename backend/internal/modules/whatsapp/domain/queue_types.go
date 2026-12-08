@@ -74,6 +74,7 @@ type SendMessagePayload struct {
 	MediaFilePath     string `json:"-"`
 	MediaFileSize     int64  `json:"-"`
 	MediaMimeType     string `json:"-"`
+	BatchReadMsgID    string `json:"-"`
 }
 
 func (p SendMessagePayload) EffectivePriorityTier() PriorityTier {

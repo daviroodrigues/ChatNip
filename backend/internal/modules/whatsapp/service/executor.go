@@ -61,7 +61,10 @@ func (e *HSEMExecutor) ExecuteWithPreemption(sendCtx, stepCtx context.Context, c
 
 		switch step.Metadata {
 		case "mark_as_read":
-			msgToRead := payload.QuotedMsgID
+			msgToRead := payload.BatchReadMsgID
+			if msgToRead == "" {
+				msgToRead = payload.QuotedMsgID
+			}
 			if msgToRead == "" {
 				msgToRead = payload.TargetMsgID
 			}

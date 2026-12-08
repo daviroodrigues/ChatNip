@@ -68,9 +68,11 @@ type MessageEvent struct {
 	Text         string                   `json:"text"`
 	IsFromMe     bool                     `json:"is_from_me"`
 	Timestamp    time.Time                `json:"timestamp"`
-	Action       string                   `json:"action,omitempty"`
-	TargetMsgID  string                   `json:"target_msg_id,omitempty"`
-	Reaction     string                   `json:"reaction,omitempty"`
+	Action            string                   `json:"action,omitempty"`
+	TargetMsgID       string                   `json:"target_msg_id,omitempty"`
+	QuotedMsgID       string                   `json:"quoted_msg_id,omitempty"`
+	QuotedParticipant string                   `json:"quoted_participant,omitempty"`
+	Reaction          string                   `json:"reaction,omitempty"`
 	MediaType    string                   `json:"media_type,omitempty"`
 	MediaURL     string                   `json:"media_url,omitempty"`
 	Media        *MediaAttachment         `json:"media,omitempty"`

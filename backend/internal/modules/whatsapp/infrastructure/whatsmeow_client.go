@@ -544,20 +544,23 @@ func (w *WhatsMeowAdapter) mapMessageEvent(evt *events.Message) domain.Event {
 	if rawMedia != nil {
 		mediaType = rawMedia.MediaType
 	}
+	quotedMsgID, quotedParticipant := extractQuotedInfo(evt.Message)
 
 	out := domain.MessageEvent{
-		ID:           evt.Info.ID,
-		ChatJID:      chatJID,
-		SenderJID:    evt.Info.Sender.String(),
-		SenderAltJID: senderAltJID,
-		SenderPhone:  extractSenderPhone(evt.Info.Sender, evt.Info.SenderAlt),
-		IsGroup:      evt.Info.IsGroup,
-		PushName:     evt.Info.PushName,
-		IsFromMe:     evt.Info.IsFromMe,
-		Timestamp:    evt.Info.Timestamp,
-		Text:         extractMessageBody(evt),
-		MediaType:    mediaType,
-		RawMedia:     rawMedia,
+		ID:                evt.Info.ID,
+		ChatJID:           chatJID,
+		SenderJID:         evt.Info.Sender.String(),
+		SenderAltJID:      senderAltJID,
+		SenderPhone:       extractSenderPhone(evt.Info.Sender, evt.Info.SenderAlt),
+		IsGroup:           evt.Info.IsGroup,
+		PushName:          evt.Info.PushName,
+		IsFromMe:          evt.Info.IsFromMe,
+		Timestamp:         evt.Info.Timestamp,
+		Text:              extractMessageBody(evt),
+		QuotedMsgID:       quotedMsgID,
+		QuotedParticipant: quotedParticipant,
+		MediaType:         mediaType,
+		RawMedia:          rawMedia,
 	}
 
 	if evt.Message != nil {
@@ -857,11 +860,60 @@ func (w *WhatsMeowAdapter) ListGroups(ctx context.Context) ([]domain.Group, erro
 }
 
 func buildContextInfo(quotedID, quotedParticipant string) *waE2E.ContextInfo {
+	quotedID = strings.TrimSpace(quotedID)
 	if quotedID == "" {
 		return nil
 	}
-	return &waE2E.ContextInfo{
-		StanzaID:    proto.String(quotedID),
-		Participant: proto.String(quotedParticipant),
+	ctxInfo := &waE2E.ContextInfo{
+		StanzaID: proto.String(quotedID),
 	}
+	quotedParticipant = strings.TrimSpace(quotedParticipant)
+	if quotedParticipant != "" {
+		if jid, err := parseRecipientJID(quotedParticipant); err == nil {
+			ctxInfo.Participant = proto.String(jid.String())
+		} else {
+			ctxInfo.Participant = proto.String(quotedParticipant)
+		}
+	}
+	return ctxInfo
+}
+
+func extractContextInfo(msg *waE2E.Message) *waE2E.ContextInfo {
+	if msg == nil {
+		return nil
+	}
+	switch {
+	case msg.GetExtendedTextMessage() != nil:
+		return msg.GetExtendedTextMessage().GetContextInfo()
+	case msg.GetImageMessage() != nil:
+		return msg.GetImageMessage().GetContextInfo()
+	case msg.GetVideoMessage() != nil:
+		return msg.GetVideoMessage().GetContextInfo()
+	case msg.GetAudioMessage() != nil:
+		return msg.GetAudioMessage().GetContextInfo()
+	case msg.GetDocumentMessage() != nil:
+		return msg.GetDocumentMessage().GetContextInfo()
+	case msg.GetStickerMessage() != nil:
+		return msg.GetStickerMessage().GetContextInfo()
+	default:
+		return nil
+	}
+}
+
+func extractQuotedInfo(msg *waE2E.Message) (string, string) {
+	ctxInfo := extractContextInfo(msg)
+	if ctxInfo == nil {
+		return "", ""
+	}
+	quotedID := strings.TrimSpace(ctxInfo.GetStanzaID())
+	if quotedID == "" {
+		return "", ""
+	}
+	participant := strings.TrimSpace(ctxInfo.GetParticipant())
+	if participant != "" {
+		if jid, err := parseRecipientJID(participant); err == nil {
+			participant = jid.String()
+		}
+	}
+	return quotedID, participant
 }

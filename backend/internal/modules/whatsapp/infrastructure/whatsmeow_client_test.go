@@ -100,3 +100,105 @@ func TestParseRecipientJID_StripsDevicePart(t *testing.T) {
 		})
 	}
 }
+
+func TestBuildContextInfo(t *testing.T) {
+	if got := buildContextInfo("", "553499998888@s.whatsapp.net"); got != nil {
+		t.Fatalf("expected nil ContextInfo for empty quotedID, got %+v", got)
+	}
+
+	t.Run("omits Participant when quotedParticipant is empty", func(t *testing.T) {
+		got := buildContextInfo("wamid-123", "")
+		if got == nil {
+			t.Fatal("expected non-nil ContextInfo")
+		}
+		if got.GetStanzaID() != "wamid-123" {
+			t.Fatalf("unexpected StanzaID: %q", got.GetStanzaID())
+		}
+		if got.Participant != nil {
+			t.Fatalf("expected nil Participant when empty, got %q", *got.Participant)
+		}
+	})
+
+	t.Run("normalizes quotedParticipant stripping device part", func(t *testing.T) {
+		got := buildContextInfo("wamid-456", "553499998888:1@s.whatsapp.net")
+		if got == nil {
+			t.Fatal("expected non-nil ContextInfo")
+		}
+		if got.GetStanzaID() != "wamid-456" {
+			t.Fatalf("unexpected StanzaID: %q", got.GetStanzaID())
+		}
+		if got.Participant == nil || *got.Participant != "553499998888@s.whatsapp.net" {
+			t.Fatalf("expected normalized Participant, got %v", got.Participant)
+		}
+	})
+}
+
+func TestMapMessageEvent_ExtractsQuotedInfo(t *testing.T) {
+	adapter := &WhatsMeowAdapter{}
+	now := time.Now().UTC()
+
+	t.Run("extended text reply extracts quoted_msg_id and normalizes quoted_participant", func(t *testing.T) {
+		evt := &events.Message{
+			Info: types.MessageInfo{
+				ID:        "msg-reply-1",
+				Timestamp: now,
+				MessageSource: types.MessageSource{
+					Chat:   types.NewJID("120363025000000000", types.GroupServer),
+					Sender: types.NewJID("553488887777", types.DefaultUserServer),
+				},
+			},
+			Message: &waE2E.Message{
+				ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+					Text: proto.String("Respondendo"),
+					ContextInfo: &waE2E.ContextInfo{
+						StanzaID:    proto.String("orig-wamid-1"),
+						Participant: proto.String("553499998888:1@s.whatsapp.net"),
+					},
+				},
+			},
+		}
+
+		mapped, ok := adapter.mapMessageEvent(evt).(domain.MessageEvent)
+		if !ok {
+			t.Fatal("expected domain.MessageEvent")
+		}
+		if mapped.QuotedMsgID != "orig-wamid-1" {
+			t.Fatalf("unexpected QuotedMsgID: %q", mapped.QuotedMsgID)
+		}
+		if mapped.QuotedParticipant != "553499998888@s.whatsapp.net" {
+			t.Fatalf("unexpected QuotedParticipant: %q", mapped.QuotedParticipant)
+		}
+	})
+
+	t.Run("image reply extracts quoted_msg_id", func(t *testing.T) {
+		evt := &events.Message{
+			Info: types.MessageInfo{
+				ID:        "msg-reply-2",
+				Timestamp: now,
+				MessageSource: types.MessageSource{
+					Chat:   types.NewJID("553499998888", types.DefaultUserServer),
+					Sender: types.NewJID("553499998888", types.DefaultUserServer),
+				},
+			},
+			Message: &waE2E.Message{
+				ImageMessage: &waE2E.ImageMessage{
+					Caption: proto.String("Foto em resposta"),
+					ContextInfo: &waE2E.ContextInfo{
+						StanzaID: proto.String("orig-wamid-2"),
+					},
+				},
+			},
+		}
+
+		mapped, ok := adapter.mapMessageEvent(evt).(domain.MessageEvent)
+		if !ok {
+			t.Fatal("expected domain.MessageEvent")
+		}
+		if mapped.QuotedMsgID != "orig-wamid-2" {
+			t.Fatalf("unexpected QuotedMsgID: %q", mapped.QuotedMsgID)
+		}
+		if mapped.QuotedParticipant != "" {
+			t.Fatalf("expected empty QuotedParticipant, got %q", mapped.QuotedParticipant)
+		}
+	})
+}

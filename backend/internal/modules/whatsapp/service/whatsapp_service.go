@@ -247,7 +247,7 @@ func (s *WhatsAppService) ExecuteBurstStepWithOpts(ctx context.Context, payload 
 
 	execPayload := payload
 	if opts.BatchReadMsgID != "" {
-		execPayload.QuotedMsgID = opts.BatchReadMsgID
+		execPayload.BatchReadMsgID = opts.BatchReadMsgID
 	}
 
 	if payload.Action == "reaction" || payload.Action == "react" || payload.Action == "revoke" || payload.Action == "delete" || payload.Action == "read" || payload.Action == "mark_read" || payload.Action == "presence" || payload.Action == "reject_call" || payload.IsBroadcastOrChannelTarget() {
