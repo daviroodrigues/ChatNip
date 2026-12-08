@@ -55,6 +55,7 @@ type SendMessageRequest struct {
 	IsGIF             bool      `json:"is_gif,omitempty"`
 	FileName          string    `json:"file_name,omitempty"`
 	IsPriority        bool      `json:"is_priority,omitempty"`
+	PriorityTier      string    `json:"priority_tier,omitempty"`
 	QuotedMsgID       string    `json:"quoted_msg_id,omitempty"`
 	QuotedParticipant string    `json:"quoted_participant,omitempty"`
 	IsGroup           bool      `json:"is_group"`
@@ -90,6 +91,7 @@ type EditMessageRequest struct {
 	NewMessage    string `json:"new_message"`
 	IsGroup       bool   `json:"is_group,omitempty"`
 	IsPriority    bool   `json:"is_priority,omitempty"`
+	PriorityTier  string `json:"priority_tier,omitempty"`
 }
 
 type ReactionMessageRequest struct {
@@ -101,6 +103,7 @@ type ReactionMessageRequest struct {
 	Reaction      string `json:"reaction"`
 	IsGroup       bool   `json:"is_group,omitempty"`
 	IsPriority    bool   `json:"is_priority,omitempty"`
+	PriorityTier  string `json:"priority_tier,omitempty"`
 }
 
 type RevokeMessageRequest struct {
@@ -111,6 +114,7 @@ type RevokeMessageRequest struct {
 	MessageID     string `json:"message_id"`
 	IsGroup       bool   `json:"is_group,omitempty"`
 	IsPriority    bool   `json:"is_priority,omitempty"`
+	PriorityTier  string `json:"priority_tier,omitempty"`
 }
 
 type LoginPairCodeRequest struct {
@@ -246,4 +250,5 @@ type SendChannelMessageRequest struct {
 	FileName      string    `json:"file_name,omitempty"`
 	IsGIF         bool      `json:"is_gif,omitempty"`
 	IsPriority    bool      `json:"is_priority,omitempty"`
+	PriorityTier  string    `json:"priority_tier,omitempty"`
 }

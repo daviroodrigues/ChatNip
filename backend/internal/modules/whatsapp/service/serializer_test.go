@@ -183,3 +183,82 @@ func TestAttenuateBurstPauses_ForcesMicroPauseAfterThreshold(t *testing.T) {
 		t.Fatalf("expected exactly 1 forced micro-pause after crossing 12s composing, got %d (%+v)", pausedCount, res)
 	}
 }
+
+func TestSessionGate_InteractivePreemptsBulkAndYieldsToFast(t *testing.T) {
+	gate := &SessionGate{}
+	ctx := context.Background()
+
+	if err := gate.AcquireStandard(ctx); err != nil {
+		t.Fatalf("AcquireStandard failed: %v", err)
+	}
+
+	bulkCtx, bulkCancel := context.WithCancelCause(ctx)
+	gate.RegisterStandardCancel(bulkCancel)
+
+	interDone := make(chan error, 1)
+	go func() {
+		err := gate.AcquireInteractive(ctx)
+		if err == nil {
+			gate.Release()
+		}
+		interDone <- err
+	}()
+
+	select {
+	case <-bulkCtx.Done():
+		if !errors.Is(context.Cause(bulkCtx), ErrPreempted) {
+			t.Fatalf("expected ErrPreempted on bulk, got %v", context.Cause(bulkCtx))
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("expected AcquireInteractive to preempt bulk")
+	}
+
+	gate.ClearStandardCancel()
+	gate.Release()
+
+	select {
+	case err := <-interDone:
+		if err != nil {
+			t.Fatalf("AcquireInteractive failed: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("AcquireInteractive did not complete")
+	}
+}
+
+func TestSessionSerializer_AcquireChatFIFO(t *testing.T) {
+	s := NewSessionSerializer(nil)
+	ctx := context.Background()
+
+	unlock1, err := s.AcquireChatFIFO(ctx, "sess-1", "5511999999999@s.whatsapp.net", whatsappDomain.PriorityRealtime)
+	if err != nil {
+		t.Fatalf("first AcquireChatFIFO failed: %v", err)
+	}
+
+	order := make([]int, 0, 2)
+	secondDone := make(chan struct{})
+	go func() {
+		unlock2, err := s.AcquireChatFIFO(ctx, "sess-1", "5511999999999@s.whatsapp.net", whatsappDomain.PriorityRealtime)
+		if err != nil {
+			t.Errorf("second AcquireChatFIFO failed: %v", err)
+			return
+		}
+		order = append(order, 2)
+		unlock2()
+		close(secondDone)
+	}()
+
+	time.Sleep(30 * time.Millisecond)
+	order = append(order, 1)
+	unlock1()
+
+	select {
+	case <-secondDone:
+	case <-time.After(time.Second):
+		t.Fatal("second FIFO waiter timed out")
+	}
+
+	if len(order) != 2 || order[0] != 1 || order[1] != 2 {
+		t.Fatalf("expected strict FIFO order [1 2], got %v", order)
+	}
+}

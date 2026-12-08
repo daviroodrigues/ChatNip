@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -18,8 +19,9 @@ import (
 )
 
 const (
-	maxMediaIngestAttempts = 10
-	mediaRetryInterval     = 15 * time.Second
+	maxMediaIngestAttempts        = 10
+	mediaRetryInterval            = 15 * time.Second
+	defaultMediaWorkerConcurrency = 8
 )
 
 type IncomingMediaRequest struct {
@@ -47,6 +49,7 @@ type MediaIngestService struct {
 	backendURL         string
 	backendInternalKey string
 	tempDir            string
+	sem                chan struct{}
 	logger             zerolog.Logger
 }
 
@@ -70,6 +73,7 @@ func NewMediaIngestService(
 		backendURL:         strings.TrimRight(backendURL, "/"),
 		backendInternalKey: backendInternalKey,
 		tempDir:            tempDir,
+		sem:                make(chan struct{}, defaultMediaWorkerConcurrency),
 		logger:             logger,
 	}
 }
@@ -96,7 +100,9 @@ func (s *MediaIngestService) processDueRetries(ctx context.Context) {
 		return
 	}
 	for _, job := range jobs {
+		s.acquireSlot()
 		s.processJob(ctx, job)
+		s.releaseSlot()
 	}
 }
 
@@ -131,11 +137,34 @@ func (s *MediaIngestService) IngestIncomingMedia(ctx context.Context, evt domain
 	}
 
 	if err := s.repo.Create(ctx, job); err != nil {
+		if errors.Is(err, domain.ErrDuplicateMediaIngest) {
+			s.logger.Debug().
+				Str("session_id", evt.SessionID).
+				Str("message_id", evt.ID).
+				Msg("Duplicate media ingest job ignored")
+			return
+		}
 		s.logger.Error().Err(err).Str("message_id", evt.ID).Msg("Failed to persist media ingest job")
 		return
 	}
 
-	go s.processJob(context.Background(), job)
+	go func() {
+		s.acquireSlot()
+		defer s.releaseSlot()
+		s.processJob(context.Background(), job)
+	}()
+}
+
+func (s *MediaIngestService) acquireSlot() {
+	if s.sem != nil {
+		s.sem <- struct{}{}
+	}
+}
+
+func (s *MediaIngestService) releaseSlot() {
+	if s.sem != nil {
+		<-s.sem
+	}
 }
 
 func (s *MediaIngestService) processJob(ctx context.Context, job *domain.MediaIngestJob) {
@@ -148,9 +177,9 @@ func (s *MediaIngestService) processJob(ctx context.Context, job *domain.MediaIn
 		s.logger.Warn().
 			Str("job_id", job.ID).
 			Str("message_id", job.MessageID).
-			Msg("BACKEND_API_URL not configured; skipping presigned PUT handshake and publishing message")
+			Msg("BACKEND_API_URL not configured; skipping presigned PUT handshake and publishing media update")
 		s.cleanupLocalFile(job)
-		s.publishMessageEvent(ctx, job, "unconfigured")
+		_ = s.publishMediaUpdatedEvent(ctx, job, "unconfigured", "")
 		job.Status = domain.MediaStatusDone
 		_ = s.repo.UpdateState(ctx, job)
 		return
@@ -173,8 +202,8 @@ func (s *MediaIngestService) processJob(ctx context.Context, job *domain.MediaIn
 
 	s.cleanupLocalFile(job)
 
-	if err := s.publishMessageEvent(ctx, job, "ready"); err != nil {
-		s.handleFailure(ctx, job, fmt.Errorf("publish message event: %w", err))
+	if err := s.publishMediaUpdatedEvent(ctx, job, "ready", ""); err != nil {
+		s.handleFailure(ctx, job, fmt.Errorf("publish media updated event: %w", err))
 		return
 	}
 
@@ -315,24 +344,22 @@ func (s *MediaIngestService) uploadFileStreaming(ctx context.Context, localPath,
 	return nil
 }
 
-func (s *MediaIngestService) publishMessageEvent(ctx context.Context, job *domain.MediaIngestJob, mediaStatus string) error {
-	var msgEvt domain.MessageEvent
-	if err := json.Unmarshal([]byte(job.EventPayload), &msgEvt); err != nil {
-		return err
-	}
-
-	msgEvt.MediaType = job.MediaType
-	msgEvt.Media = &domain.MediaAttachment{
+func (s *MediaIngestService) publishMediaUpdatedEvent(ctx context.Context, job *domain.MediaIngestJob, mediaStatus, errMsg string) error {
+	data := domain.MediaUpdatedData{
+		MessageID:  job.MessageID,
+		SessionID:  job.SessionID,
+		TenantID:   job.TenantID,
 		MediaID:    job.MediaID,
 		MediaType:  job.MediaType,
 		Mimetype:   job.Mimetype,
 		FileLength: job.FileLength,
 		FileName:   job.FileName,
 		Status:     mediaStatus,
+		Error:      errMsg,
 	}
 
-	envelope := domain.NewEventEnvelope("message.received", msgEvt.ID, job.TenantID, job.SessionID, msgEvt)
-	return s.publisher.Publish(ctx, "whatsapp.message.received", envelope)
+	envelope := domain.NewEventEnvelope("message.media.updated", job.MessageID, job.TenantID, job.SessionID, data)
+	return s.publisher.Publish(ctx, "whatsapp.message.media_updated", envelope)
 }
 
 func (s *MediaIngestService) handleFailure(ctx context.Context, job *domain.MediaIngestJob, err error) {
@@ -347,7 +374,7 @@ func (s *MediaIngestService) handleFailure(ctx context.Context, job *domain.Medi
 			Msg("Media ingest permanently failed after max attempts")
 
 		s.cleanupLocalFile(job)
-		_ = s.publishMessageEvent(ctx, job, "failed")
+		_ = s.publishMediaUpdatedEvent(ctx, job, "failed", err.Error())
 		job.Status = domain.MediaStatusFailed
 		_ = s.repo.UpdateState(ctx, job)
 		return

@@ -40,15 +40,24 @@ func NewEventEnvelope(eventType, correlationID, tenantID, sessionID string, data
 	}
 }
 
+type PriorityTier string
+
+const (
+	PriorityRealtime    PriorityTier = "realtime"
+	PriorityInteractive PriorityTier = "interactive"
+	PriorityBulk        PriorityTier = "bulk"
+)
+
 type SendMessagePayload struct {
-	CorrelationID     string `json:"correlation_id"`
-	SessionID         string `json:"session_id"`
-	RemoteJID         string `json:"jid"`
-	TargetType        string `json:"target_type,omitempty"`
-	Text              string `json:"message"`
-	IsGroup           bool   `json:"is_group"`
-	IsPriority        bool   `json:"is_priority"`
-	MediaURL          string `json:"media_url,omitempty"`
+	CorrelationID     string       `json:"correlation_id"`
+	SessionID         string       `json:"session_id"`
+	RemoteJID         string       `json:"jid"`
+	TargetType        string       `json:"target_type,omitempty"`
+	Text              string       `json:"message"`
+	IsGroup           bool         `json:"is_group"`
+	IsPriority        bool         `json:"is_priority"`
+	PriorityTier      PriorityTier `json:"priority_tier,omitempty"`
+	MediaURL          string       `json:"media_url,omitempty"`
 	MediaType         string `json:"media_type,omitempty"`
 	IsPTT             bool   `json:"is_ptt,omitempty"`
 	IsGIF             bool   `json:"is_gif,omitempty"`
@@ -67,6 +76,21 @@ type SendMessagePayload struct {
 	MediaMimeType     string `json:"-"`
 }
 
+func (p SendMessagePayload) EffectivePriorityTier() PriorityTier {
+	switch PriorityTier(strings.ToLower(strings.TrimSpace(string(p.PriorityTier)))) {
+	case PriorityRealtime, "fast":
+		return PriorityRealtime
+	case PriorityInteractive:
+		return PriorityInteractive
+	case PriorityBulk, "standard", "normal":
+		return PriorityBulk
+	}
+	if p.IsPriority {
+		return PriorityRealtime
+	}
+	return PriorityBulk
+}
+
 func (p SendMessagePayload) IsBroadcastOrChannelTarget() bool {
 	return p.Action == "status" ||
 		p.TargetType == "status" ||
@@ -74,6 +98,33 @@ func (p SendMessagePayload) IsBroadcastOrChannelTarget() bool {
 		p.TargetType == "channel" ||
 		p.RemoteJID == "status@broadcast" ||
 		strings.HasSuffix(p.RemoteJID, "@newsletter")
+}
+
+type MessageSendingData struct {
+	SessionID string `json:"session_id"`
+	JID       string `json:"jid"`
+	Status    string `json:"status"`
+}
+
+type MessageSendingEvent struct {
+	SchemaVersion string             `json:"schema_version,omitempty"`
+	EventType     string             `json:"event_type"`
+	CorrelationID string             `json:"correlation_id"`
+	Timestamp     time.Time          `json:"timestamp"`
+	Data          MessageSendingData `json:"data"`
+}
+
+type MediaUpdatedData struct {
+	MessageID  string `json:"message_id"`
+	SessionID  string `json:"session_id"`
+	TenantID   string `json:"tenant_id,omitempty"`
+	MediaID    string `json:"media_id,omitempty"`
+	MediaType  string `json:"media_type"`
+	Mimetype   string `json:"mimetype,omitempty"`
+	FileLength uint64 `json:"file_length,omitempty"`
+	FileName   string `json:"file_name,omitempty"`
+	Status     string `json:"status"`
+	Error      string `json:"error,omitempty"`
 }
 
 type MessageSentData struct {

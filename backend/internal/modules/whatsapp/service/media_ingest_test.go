@@ -131,17 +131,29 @@ func TestMediaIngestService_DiskDownloadAndPresignedPut(t *testing.T) {
 	if string(putReceived) != string(mediaBytes) {
 		t.Fatalf("uploaded bytes mismatch: got %q, want %q", string(putReceived), string(mediaBytes))
 	}
-	if pub.routingKey != "whatsapp.message.received" {
-		t.Fatalf("expected routing key whatsapp.message.received, got %q", pub.routingKey)
+	if pub.routingKey != "whatsapp.message.media_updated" {
+		t.Fatalf("expected routing key whatsapp.message.media_updated, got %q", pub.routingKey)
 	}
 
 	env, ok := pub.payload.(domain.EventEnvelope)
 	if !ok {
 		t.Fatalf("expected EventEnvelope, got %T", pub.payload)
 	}
-	msgEvt, ok := env.Data.(domain.MessageEvent)
-	if !ok || msgEvt.Media == nil || msgEvt.Media.MediaID != "media-uuid-7" || msgEvt.Media.Status != "ready" {
-		t.Fatalf("unexpected published message event: %+v", env.Data)
+	if env.EventType != "message.media.updated" {
+		t.Fatalf("expected event_type message.media.updated, got %q", env.EventType)
+	}
+	mediaUpd, ok := env.Data.(domain.MediaUpdatedData)
+	if !ok || mediaUpd.MediaID != "media-uuid-7" || mediaUpd.Status != "ready" {
+		t.Fatalf("unexpected published media update event: %+v", env.Data)
+	}
+
+	// Idempotência: segunda chamada com mesmo (session_id, message_id) deve ser ignorada
+	pub.done = make(chan struct{})
+	svc.IngestIncomingMedia(context.Background(), evt)
+	select {
+	case <-pub.done:
+		t.Fatal("expected duplicate media ingest to be ignored")
+	case <-time.After(150 * time.Millisecond):
 	}
 
 	matches, _ := filepath.Glob(filepath.Join(tmpDir, "wa_*.bin"))

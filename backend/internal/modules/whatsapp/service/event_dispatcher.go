@@ -103,11 +103,29 @@ func (h *MessageHandler) Handle(ctx context.Context, evt domain.Event, sessionID
 	e.TenantID = tenantID
 
 	if e.RawMedia != nil && h.mediaIngest != nil {
+		pendingEvt := e
+		pendingEvt.MediaType = e.RawMedia.MediaType
+		pendingEvt.Media = &domain.MediaAttachment{
+			MediaType:  e.RawMedia.MediaType,
+			Mimetype:   e.RawMedia.Mimetype,
+			FileLength: e.RawMedia.FileLength,
+			FileName:   e.RawMedia.FileName,
+			Status:     "pending",
+		}
+
+		pendingEnvelope := domain.NewEventEnvelope("message.received", pendingEvt.ID, tenantID, sessionID, pendingEvt)
+		if pubErr := h.publisher.Publish(ctx, "whatsapp.message.received", pendingEnvelope); pubErr != nil {
+			h.logger.Error().Err(pubErr).
+				Str("session_id", sessionID).
+				Str("message_id", e.ID).
+				Msg("Failed to publish pending media message to RabbitMQ")
+		}
+
 		h.logger.Info().
 			Str("session_id", sessionID).
 			Str("message_id", e.ID).
 			Str("media_type", e.RawMedia.MediaType).
-			Msg("Incoming media detected, starting disk download & presigned PUT pipeline")
+			Msg("Incoming media detected, starting async download & presigned PUT pipeline")
 		h.mediaIngest.IngestIncomingMedia(ctx, e)
 		return
 	}

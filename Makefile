@@ -84,9 +84,13 @@ backup-manager: ## Launch interactive Backup Manager
 	@echo "🔄 Launching Backup Manager..."
 	@cd deployments/scripts && ./manager.sh
 
-restore: ## Restore backup (usage: make restore file=daily/whatsapp-backup-...)
+restore: ## Restore backup (usage: make restore file=daily/whatsapp-backup-... or make restore --latest)
 	@echo "♻️  Restoring backup..."
-	@cd deployments/scripts && ./restore.sh $(filter-out $@,$(MAKECMDGOALS))
+	@if [ -n "$(file)" ]; then \
+		./deployments/scripts/restore.sh "$(file)"; \
+	else \
+		./deployments/scripts/restore.sh $(filter-out $@,$(MAKECMDGOALS)); \
+	fi
 
 %:
 	@:

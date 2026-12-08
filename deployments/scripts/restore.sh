@@ -2,68 +2,193 @@
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
-source "$SCRIPT_DIR/libs/common.sh" 2>/dev/null || true
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/libs/common.sh"
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/libs/ui.sh"
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/libs/local.sh"
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/libs/cloud.sh"
 
-BACKUP_DIR="${REPO_ROOT}/volumes/backups"
-CONTAINER_APP="chatnip-core"
-DB_PATH_IN_CONTAINER="/data/whatsapp.db"
+DB_PATH_IN_CONTAINER="${CHATNIP_DB_PATH:-/data/whatsapp.db}"
 
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-CYAN='\033[0;36m'
-BOLD='\033[1m'
-NC='\033[0m'
+usage() {
+    echo ""
+    echo -e "  ${BCYAN}Uso:${NC} ./restore.sh [OPÇÕES] <arquivo|--latest> [chave-privada.asc|-]"
+    echo ""
+    echo -e "  ${WHITE}Opções:${NC}"
+    echo -e "    --source=auto|local|cloud   Onde buscar o backup (padrão: auto = local primeiro, depois nuvem)"
+    echo -e "    --latest                    Seleciona automaticamente o backup mais recente"
+    echo -e "    -y, --yes                   Pula a confirmação interativa"
+    echo -e "    -h, --help                  Exibe esta ajuda"
+    echo ""
+    echo -e "  ${WHITE}Exemplos:${NC}"
+    echo -e "    ./restore.sh --latest"
+    echo -e "    ./restore.sh --source=local --latest"
+    echo -e "    ./restore.sh daily/whatsapp-backup-2026-11-10_02-00-00.sqlite.gz.gpg"
+    echo -e "    cat chave-privada.asc | ./restore.sh --latest -"
+    echo ""
+}
 
-if [ -z "$1" ]; then
-    echo -e "${RED}❌ Usage: ./restore.sh <filename-or-relative-path> [path-to-private-key.asc]${NC}"
-    echo -e "   Example: ./restore.sh daily/whatsapp-backup-2026-11-10_02-00-00.sqlite.gz.gpg"
-    echo -e "   Example: ./restore.sh daily/whatsapp-backup-2026-11-10_02-00-00.sqlite.gz.gpg /tmp/my-key.asc"
-    echo -e "   Piped key: cat my-key.asc | ./restore.sh daily/whatsapp-backup-2026-11-10_02-00-00.sqlite.gz.gpg -"
+SOURCE_MODE="auto"
+USE_LATEST=false
+AUTO_CONFIRM=false
+POSITIONAL_ARGS=()
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --source=*)
+            SOURCE_MODE="${1#*=}"
+            shift
+            ;;
+        --source)
+            SOURCE_MODE="$2"
+            shift 2
+            ;;
+        --latest)
+            USE_LATEST=true
+            shift
+            ;;
+        -y|--yes)
+            AUTO_CONFIRM=true
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            POSITIONAL_ARGS+=("$1")
+            shift
+            ;;
+    esac
+done
+
+case "$SOURCE_MODE" in
+    auto|local|cloud) ;;
+    *)
+        ui::error "Origem inválida: '${SOURCE_MODE}'. Use: auto, local ou cloud."
+        exit 1
+        ;;
+esac
+
+TARGET_INPUT=""
+GPG_KEY_ARG=""
+
+if [ "$USE_LATEST" = true ]; then
+    GPG_KEY_ARG="${POSITIONAL_ARGS[0]:-}"
+else
+    TARGET_INPUT="${POSITIONAL_ARGS[0]:-}"
+    GPG_KEY_ARG="${POSITIONAL_ARGS[1]:-}"
+fi
+
+if [ "$USE_LATEST" = false ] && [ -z "$TARGET_INPUT" ]; then
+    usage
     exit 1
 fi
 
-TARGET_INPUT="$1"
-GPG_KEY_ARG="$2"
 BACKUP_FILE=""
+SOURCE_USED=""
 
-if [ -f "$TARGET_INPUT" ]; then
-    BACKUP_FILE="$TARGET_INPUT"
-elif [ -f "${BACKUP_DIR}/$TARGET_INPUT" ]; then
-    BACKUP_FILE="${BACKUP_DIR}/$TARGET_INPUT"
+resolve_from_local() {
+    if [ "$USE_LATEST" = true ]; then
+        local latest_rel
+        latest_rel=$(local::latest_file) || return 1
+        BACKUP_FILE="$BACKUP_DIR/$latest_rel"
+        SOURCE_USED="local"
+        return 0
+    fi
+
+    local found
+    found=$(local::find_file "$TARGET_INPUT") || return 1
+    BACKUP_FILE="$found"
+    SOURCE_USED="local"
+    return 0
+}
+
+resolve_from_cloud() {
+    if ! cloud::is_configured; then
+        return 1
+    fi
+
+    local s3_rel=""
+    if [ "$USE_LATEST" = true ]; then
+        s3_rel=$(cloud::latest_file) || return 1
+    else
+        s3_rel=$(cloud::find_file "$TARGET_INPUT") || return 1
+    fi
+
+    ui::step "Baixando backup da nuvem: ${WHITE}${s3_rel}${NC}..."
+    if cloud::download_file "$s3_rel" "$BACKUP_DIR"; then
+        BACKUP_FILE="$BACKUP_DIR/$s3_rel"
+        SOURCE_USED="cloud"
+        ui::success "Backup salvo no cache local: ${DIM}${BACKUP_FILE}${NC}"
+        return 0
+    fi
+
+    ui::error "Falha ao baixar backup da nuvem: ${s3_rel}"
+    return 1
+}
+
+if [ "$SOURCE_MODE" = "local" ]; then
+    resolve_from_local || true
+elif [ "$SOURCE_MODE" = "cloud" ]; then
+    resolve_from_cloud || true
 else
-    FOUND=$(find "$BACKUP_DIR" -type f -name "$(basename "$TARGET_INPUT")" 2>/dev/null | head -n 1)
-    if [ -n "$FOUND" ] && [ -f "$FOUND" ]; then
-        BACKUP_FILE="$FOUND"
+    if ! resolve_from_local; then
+        ui::info "Arquivo não encontrado neste servidor. Buscando na nuvem..."
+        resolve_from_cloud || true
     fi
 fi
 
 if [ -z "$BACKUP_FILE" ] || [ ! -f "$BACKUP_FILE" ]; then
-    echo -e "${RED}❌ Backup file not found locally: $TARGET_INPUT${NC}"
-    echo -e "${YELLOW}Tip: Use './manager.sh' to download it from S3 first.${NC}"
+    if [ "$USE_LATEST" = true ]; then
+        ui::error "Nenhum backup encontrado (origem: ${SOURCE_MODE})."
+    else
+        ui::error "Backup não encontrado (origem: ${SOURCE_MODE}): ${TARGET_INPUT}"
+    fi
+    ui::info "Execute ${WHITE}make backup-manager${NC} para ver todos os backups disponíveis."
     exit 1
 fi
 
-echo -e "${CYAN}╔══════════════════════════════════════════════════════════════╗${NC}"
-echo -e "${CYAN}║${NC}${BOLD}            ♻️  CHATNIP RESTORE WIZARD                         ${NC}${CYAN}║${NC}"
-echo -e "${CYAN}╚══════════════════════════════════════════════════════════════╝${NC}"
-echo -e "Selected file: ${BOLD}$BACKUP_FILE${NC}"
-echo -e "File size:     ${BOLD}$(du -h "$BACKUP_FILE" | cut -f1)${NC}"
+REL_DISPLAY="${BACKUP_FILE#$BACKUP_DIR/}"
+META=$(ui::format_backup_meta "$REL_DISPLAY")
+IFS='|' read -r FRIENDLY_DATE FRIENDLY_TIER <<< "$META"
+FILE_SIZE=$(du -h "$BACKUP_FILE" | cut -f1)
+
+if [ "$SOURCE_USED" = "cloud" ]; then
+    SOURCE_LABEL="${BBLUE}☁  Nuvem (baixado para cache local)${NC}"
+else
+    SOURCE_LABEL="${BGREEN}⚡ Local (restauração rápida)${NC}"
+fi
+
+ui::header "Assistente de Restauração"
+ui::box_start "Resumo da Restauração" "$CYAN"
+ui::box_line "${GRAY}Data:${NC}     ${WHITE}${FRIENDLY_DATE}${NC} ${GRAY}(${FRIENDLY_TIER})${NC}"
+ui::box_line "${GRAY}Origem:${NC}   ${SOURCE_LABEL}"
+ui::box_line "${GRAY}Tamanho:${NC}  ${WHITE}${FILE_SIZE}${NC}"
+ui::box_line "${GRAY}Arquivo:${NC}  ${DIM}${REL_DISPLAY}${NC}"
+ui::box_line "${GRAY}Destino:${NC}  ${WHITE}${CONTAINER_APP}${NC}${GRAY}:${DB_PATH_IN_CONTAINER}${NC}"
+ui::box_end "$CYAN"
 echo ""
 
-echo -e "${RED}${BOLD}⚠️  CRITICAL WARNING!${NC}"
-echo -e "You are about to REPLACE the active WhatsApp database with this backup."
-echo -e "${RED}All current sessions, active messages and state will be overwritten!${NC}"
+ui::box_start "Atenção" "$RED"
+ui::box_line "${BRED}O banco de dados atual será substituído por este backup.${NC}"
+ui::box_line "${GRAY}Sessões e dados posteriores a esta data serão sobrescritos.${NC}"
+ui::box_end "$RED"
 echo ""
 
-if [ "$GPG_KEY_ARG" != "-" ]; then
-    read -p "Type 'RESTORE' to proceed: " reply
-    if [ "$reply" != "RESTORE" ]; then
-        echo -e "${YELLOW}Operation cancelled by user.${NC}"
+if [ "$GPG_KEY_ARG" != "-" ] && [ "$AUTO_CONFIRM" = false ]; then
+    printf "  ${BYELLOW}▸${NC} Digite ${WHITE}RESTAURAR${NC} para confirmar (ou Enter para cancelar): "
+    read -r reply
+    if [ "$reply" != "RESTAURAR" ] && [ "$reply" != "RESTORE" ]; then
+        echo ""
+        ui::warn "Operação cancelada. Nenhuma alteração foi feita."
         exit 0
     fi
+    echo ""
 fi
 
 TEMP_DECRYPTED="/tmp/whatsapp_restore_$$.sqlite.gz"
@@ -71,6 +196,7 @@ TEMP_DB="/tmp/whatsapp_restore_$$.db"
 TEMP_GPG_HOME=""
 
 cleanup() {
+    ui::cursor_show
     rm -f "$TEMP_DECRYPTED" "$TEMP_DB"
     if [ -n "$TEMP_GPG_HOME" ] && [ -d "$TEMP_GPG_HOME" ]; then
         find "$TEMP_GPG_HOME" -type f -exec rm -f {} + 2>/dev/null || true
@@ -80,83 +206,103 @@ cleanup() {
 trap cleanup EXIT
 
 if [[ "$BACKUP_FILE" == *.gpg ]]; then
-    echo -e "${YELLOW}🔐 Backup is OpenGPG encrypted (.gpg).${NC}"
-
     TEMP_GPG_HOME=$(mktemp -d /tmp/chatnip-restore-gpg-XXXXXX)
     chmod 700 "$TEMP_GPG_HOME"
 
     KEY_IMPORTED=false
+    USE_HOST_GPG=false
 
     if [ -n "$GPG_KEY_ARG" ]; then
-        if [ "$GPG_KEY_ARG" == "-" ]; then
-            echo -e "${CYAN}🔑 Reading private key from STDIN...${NC}"
+        if [ "$GPG_KEY_ARG" = "-" ]; then
+            ui::step "Lendo chave privada via entrada padrão (STDIN)..."
             GNUPGHOME="$TEMP_GPG_HOME" gpg --batch --quiet --import - 2>/dev/null || true
             KEY_IMPORTED=true
         elif [ -f "$GPG_KEY_ARG" ]; then
-            echo -e "${CYAN}🔑 Importing private key from: $GPG_KEY_ARG...${NC}"
+            ui::step "Carregando chave privada de ${WHITE}${GPG_KEY_ARG}${NC}..."
             GNUPGHOME="$TEMP_GPG_HOME" gpg --batch --quiet --import "$GPG_KEY_ARG" 2>/dev/null || true
             KEY_IMPORTED=true
+        else
+            ui::error "Arquivo de chave privada não encontrado: ${GPG_KEY_ARG}"
+            exit 1
         fi
     fi
 
     if [ "$KEY_IMPORTED" = false ]; then
         HOST_HAS_KEY=$(gpg --list-secret-keys --with-colons 2>/dev/null | awk -F: '/^sec/{print $5; exit}')
         if [ -n "$HOST_HAS_KEY" ]; then
-            echo -e "${GREEN}🔑 Secret key found in local environment keyring.${NC}"
+            ui::info "Chave privada encontrada no chaveiro local."
             USE_HOST_GPG=true
         else
-            USE_HOST_GPG=false
-            echo -e "${YELLOW}A chave privada não reside neste servidor (por política de segurança).${NC}"
-            echo -e "Como deseja fornecer sua chave privada OpenGPG para a restauração?"
-            echo -e "  [1] Informar o caminho de um arquivo temporário (ex: /tmp/my-key.asc)"
-            echo -e "  [2] Colar o bloco ASCII da chave privada agora pelo terminal"
-            read -p "> " key_opt
-
-            if [ "$key_opt" == "1" ]; then
-                read -p "Caminho do arquivo da chave privada: " priv_path
-                if [ ! -f "$priv_path" ]; then
-                    echo -e "${RED}❌ Arquivo não encontrado: $priv_path${NC}"
-                    exit 1
-                fi
-                GNUPGHOME="$TEMP_GPG_HOME" gpg --batch --quiet --import "$priv_path" 2>/dev/null || true
-            elif [ "$key_opt" == "2" ]; then
-                echo -e "${CYAN}Cole o bloco da chave privada abaixo (pressione ENTER, depois digite 'EOF' ou aperte Ctrl+D):${NC}"
-                KEY_BUFFER=""
-                while IFS= read -r line; do
-                    [ "$line" == "EOF" ] && break
-                    KEY_BUFFER+="$line"$'\n'
-                done
-                echo "$KEY_BUFFER" | GNUPGHOME="$TEMP_GPG_HOME" gpg --batch --quiet --import 2>/dev/null || true
-            else
-                echo -e "${RED}Opção inválida.${NC}"
-                exit 1
+            key_items=(
+                "Informar caminho de arquivo|Ex: /tmp/minha-chave.asc"
+                "Colar chave no terminal|Cole o bloco de texto da sua chave privada"
+                "Cancelar|Abortar a restauração"
+            )
+            if ! ui::menu "" "Chave Privada Necessária" "${key_items[@]}"; then
+                ui::warn "Operação cancelada."
+                exit 0
             fi
+
+            case "$UI_MENU_RESULT" in
+                0)
+                    echo ""
+                    printf "  ${CYAN}▸${NC} Caminho do arquivo da chave privada: "
+                    read -r priv_path
+                    if [ ! -f "$priv_path" ]; then
+                        ui::error "Arquivo não encontrado: ${priv_path}"
+                        exit 1
+                    fi
+                    GNUPGHOME="$TEMP_GPG_HOME" gpg --batch --quiet --import "$priv_path" 2>/dev/null || true
+                    ;;
+                1)
+                    echo ""
+                    ui::info "Cole a chave privada abaixo. Ao terminar, digite ${WHITE}EOF${NC} e pressione Enter (ou Ctrl+D):"
+                    echo ""
+                    KEY_BUFFER=""
+                    while IFS= read -r line; do
+                        [ "$line" = "EOF" ] && break
+                        KEY_BUFFER+="$line"$'\n'
+                    done
+                    echo "$KEY_BUFFER" | GNUPGHOME="$TEMP_GPG_HOME" gpg --batch --quiet --import 2>/dev/null || true
+                    ;;
+                *)
+                    ui::warn "Operação cancelada."
+                    exit 0
+                    ;;
+            esac
+            echo ""
         fi
     fi
 
-    echo -e "${YELLOW}🔓 Decrypting OpenGPG backup...${NC}"
-    if [ "$USE_HOST_GPG" == "true" ]; then
-        if ! gpg --yes --decrypt --output "$TEMP_DECRYPTED" "$BACKUP_FILE"; then
-            echo -e "${RED}❌ Decryption failed with host keyring.${NC}"
+    ui::step "${GRAY}[1/5]${NC} Descriptografando backup..."
+    GPG_DECRYPT_FLAGS=(--yes --decrypt --output "$TEMP_DECRYPTED")
+    if [ "$GPG_KEY_ARG" = "-" ]; then
+        GPG_DECRYPT_FLAGS=(--batch "${GPG_DECRYPT_FLAGS[@]}")
+    fi
+
+    if [ "$USE_HOST_GPG" = true ]; then
+        if ! gpg "${GPG_DECRYPT_FLAGS[@]}" "$BACKUP_FILE"; then
+            ui::error "Falha ao descriptografar com a chave do ambiente."
             exit 1
         fi
     else
-        if ! GNUPGHOME="$TEMP_GPG_HOME" gpg --yes --decrypt --output "$TEMP_DECRYPTED" "$BACKUP_FILE"; then
-            echo -e "${RED}❌ Decryption failed. Please check the private key and passphrase.${NC}"
+        if ! GNUPGHOME="$TEMP_GPG_HOME" gpg "${GPG_DECRYPT_FLAGS[@]}" "$BACKUP_FILE"; then
+            ui::error "Falha ao descriptografar. Verifique a chave privada informada."
             exit 1
         fi
     fi
     RESTORE_SOURCE="$TEMP_DECRYPTED"
 
 elif [[ "$BACKUP_FILE" == *.enc ]]; then
-    echo -e "${YELLOW}🔓 Legacy OpenSSL AES backup detected (.enc)...${NC}"
-    if [ -z "$WHATSAPP_BACKUP_PASSWORD" ]; then
-        read -s -p "Enter WHATSAPP_BACKUP_PASSWORD: " WHATSAPP_BACKUP_PASSWORD
+    ui::step "${GRAY}[1/5]${NC} Descriptografando backup legado (AES-256)..."
+    if [ -z "${WHATSAPP_BACKUP_PASSWORD:-}" ]; then
+        printf "  ${CYAN}▸${NC} Senha do backup: "
+        read -r -s WHATSAPP_BACKUP_PASSWORD
         echo ""
     fi
 
     if ! openssl enc -aes-256-cbc -d -pbkdf2 -in "$BACKUP_FILE" -out "$TEMP_DECRYPTED" -pass pass:"$WHATSAPP_BACKUP_PASSWORD" 2>/dev/null; then
-        echo -e "${RED}❌ OpenSSL decryption failed: Incorrect password or corrupted file.${NC}"
+        ui::error "Senha incorreta ou arquivo corrompido."
         exit 1
     fi
     RESTORE_SOURCE="$TEMP_DECRYPTED"
@@ -164,34 +310,45 @@ elif [[ "$BACKUP_FILE" == *.enc ]]; then
 elif [[ "$BACKUP_FILE" == *.gz ]]; then
     RESTORE_SOURCE="$BACKUP_FILE"
 else
-    echo -e "${RED}❌ Unrecognized backup format. Expected .gpg, .enc, or .gz${NC}"
+    ui::error "Formato não reconhecido. Esperado: .gpg, .enc ou .gz"
     exit 1
 fi
 
-echo -e "${YELLOW}📦 Decompressing backup archive...${NC}"
+ui::step "${GRAY}[2/5]${NC} Descompactando banco de dados..."
 if ! gunzip -c "$RESTORE_SOURCE" > "$TEMP_DB"; then
-    echo -e "${RED}❌ Decompression failed.${NC}"
+    ui::error "Falha ao descompactar o arquivo."
     exit 1
 fi
 
 if command -v sqlite3 >/dev/null 2>&1; then
-    echo -e "${CYAN}🔍 Verifying SQLite database integrity...${NC}"
+    ui::step "${GRAY}[3/5]${NC} Verificando integridade do SQLite..."
     INTEGRITY_CHECK=$(sqlite3 "$TEMP_DB" "PRAGMA quick_check;" 2>&1 || echo "failed")
     if [ "$INTEGRITY_CHECK" != "ok" ]; then
-        echo -e "${RED}❌ SQLite integrity check failed (${INTEGRITY_CHECK}). Backup file is corrupted!${NC}"
+        ui::error "Verificação de integridade falhou (${INTEGRITY_CHECK}). Arquivo corrompido!"
         exit 1
     fi
-    echo -e "${GREEN}✅ Database integrity verified (PRAGMA quick_check: ok).${NC}"
+    ui::success "Integridade verificada (OK)"
+else
+    ui::info "${GRAY}[3/5]${NC} sqlite3 não instalado no host — pulando verificação prévia."
 fi
 
-echo -e "${YELLOW}🛑 Stopping WhatsApp core service (${CONTAINER_APP})...${NC}"
-docker stop "$CONTAINER_APP" 2>/dev/null || true
+if ! docker inspect "$CONTAINER_APP" >/dev/null 2>&1; then
+    ui::error "Container '${CONTAINER_APP}' não encontrado. Suba os serviços com 'docker compose up -d' primeiro."
+    exit 1
+fi
 
-echo -e "${YELLOW}♻️  Copying restored database to ${DB_PATH_IN_CONTAINER}...${NC}"
+ui::step "${GRAY}[4/5]${NC} Parando serviço e aplicando o banco restaurado..."
+docker stop "$CONTAINER_APP" >/dev/null 2>&1 || true
+docker run --rm --volumes-from "$CONTAINER_APP" alpine:latest \
+    rm -f "${DB_PATH_IN_CONTAINER}-wal" "${DB_PATH_IN_CONTAINER}-shm" 2>/dev/null || true
 docker cp "$TEMP_DB" "${CONTAINER_APP}:${DB_PATH_IN_CONTAINER}"
 
-echo -e "${YELLOW}🚀 Restarting WhatsApp core service (${CONTAINER_APP})...${NC}"
-docker start "$CONTAINER_APP"
+ui::step "${GRAY}[5/5]${NC} Reiniciando ${WHITE}${CONTAINER_APP}${NC}..."
+docker start "$CONTAINER_APP" >/dev/null
 
-echo -e "${GREEN}🎉 WhatsApp restore completed successfully!${NC}"
-echo -e "Ephemeral decryption keys have been wiped from memory."
+echo ""
+ui::box_start "Restauração Concluída" "$GREEN"
+ui::box_line "${BGREEN}✔  Banco de dados restaurado com sucesso!${NC}"
+ui::box_line "${GRAY}Chaves temporárias de descriptografia foram removidas da memória.${NC}"
+ui::box_end "$GREEN"
+echo ""

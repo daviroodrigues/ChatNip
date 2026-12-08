@@ -1,206 +1,427 @@
 #!/bin/bash
 
-BASE_DIR="$(cd "$(dirname "$0")" && pwd)"
+BASE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-source "$BASE_DIR/libs/common.sh" 2>/dev/null || true
-source "$BASE_DIR/libs/ui.sh" 2>/dev/null || true
-source "$BASE_DIR/libs/cloud.sh" 2>/dev/null || true
+# shellcheck disable=SC1091
+source "$BASE_DIR/libs/common.sh"
+# shellcheck disable=SC1091
+source "$BASE_DIR/libs/ui.sh"
+# shellcheck disable=SC1091
+source "$BASE_DIR/libs/local.sh"
+# shellcheck disable=SC1091
+source "$BASE_DIR/libs/cloud.sh"
 
-BACKUP_DIR="../../volumes/backups"
-KEYS_DIR="../../keys"
-CONTAINER_BACKUP="chatnip-backup"
+trap 'ui::cursor_show' EXIT INT TERM
 
-export S3_BACKUP_BUCKET="$AWS_S3_BUCKET"
-export AWS_ENDPOINT_URL="$AWS_ENDPOINT_URL"
-export AWS_ACCESS_KEY_ID="$AWS_ACCESS_KEY_ID"
-export AWS_SECRET_ACCESS_KEY="$AWS_SECRET_ACCESS_KEY"
+# Cached dashboard state (refreshed before entering menu so arrow navigation is instant)
+DASH_LOCAL_COUNT="0"
+DASH_LATEST="nenhum"
+DASH_CLOUD_STATUS=""
+DASH_GPG_STATUS=""
 
-run_aws() {
-    if ! docker compose ps -q "$CONTAINER_BACKUP" > /dev/null 2>&1; then
-        echo "container_stopped"
-        return 1
+# Cached inventory arrays
+INV_PATHS=()
+INV_ORIGINS=()
+INV_SIZES=()
+
+# Picker working arrays (used by ui::pick_backup)
+PICKER_PATHS=()
+PICKER_ORIGINS=()
+PICKER_SIZES=()
+
+ctrl::refresh_dashboard() {
+    DASH_LOCAL_COUNT=$(local::count_backups)
+
+    local latest_rel
+    if latest_rel=$(local::latest_file); then
+        local meta fdate ftier
+        meta=$(ui::format_backup_meta "$latest_rel")
+        IFS='|' read -r fdate ftier <<< "$meta"
+        DASH_LATEST="${fdate} (${ftier})"
+    else
+        DASH_LATEST="nenhum"
     fi
 
-    local cmd="aws"
-    if [ -n "$AWS_ENDPOINT_URL" ]; then
-        cmd="aws --endpoint-url $AWS_ENDPOINT_URL"
-    fi
-
-    docker compose exec -T "$CONTAINER_BACKUP" $cmd "$@"
-}
-
-ctrl::dashboard() {
-    local local_count
-    local_count=$(find "$BACKUP_DIR" -type f \( -name "*.gpg" -o -name "*.enc" -o -name "*.sqlite.gz*" \) 2>/dev/null | wc -l)
-
-    local cloud_status="Off/Container Stopped"
     local cloud_raw
     cloud_raw=$(cloud::check_health)
-
-    if [[ "$cloud_raw" == *"online"* ]]; then
-        IFS='|' read -r status count <<< "$cloud_raw"
-        cloud_status="${GREEN}Online ($count files)${NC}"
-    elif [[ "$cloud_raw" == *"container_stopped"* ]]; then
-        cloud_status="${YELLOW}Container Stopped${NC}"
+    if [[ "$cloud_raw" == online* ]]; then
+        IFS='|' read -r _ count <<< "$cloud_raw"
+        DASH_CLOUD_STATUS="${BGREEN}Conectada${NC} ${GRAY}(${count} arquivo(s) no S3)${NC}"
+    elif [[ "$cloud_raw" == unconfigured* ]]; then
+        DASH_CLOUD_STATUS="${GRAY}Não configurada (modo apenas local)${NC}"
+    elif [[ "$cloud_raw" == container_stopped* ]]; then
+        DASH_CLOUD_STATUS="${BYELLOW}Serviço parado${NC} ${GRAY}(chatnip-backup)${NC}"
     else
-        cloud_status="${RED}S3 Offline / Unreachable${NC}"
+        DASH_CLOUD_STATUS="${BRED}Indisponível${NC} ${GRAY}(verifique credenciais ou rede)${NC}"
     fi
 
-    local gpg_key_file="${BACKUP_GPG_PUBLIC_KEY_PATH}"
-    local gpg_status="${RED}Missing ($gpg_key_file)${NC}"
-    if [ -f "$gpg_key_file" ]; then
-        gpg_status="${GREEN}Configured ($gpg_key_file)${NC}"
+    local gpg_key_file
+    if gpg_key_file=$(common::resolve_gpg_pub_key); then
+        DASH_GPG_STATUS="${BGREEN}Ativa${NC} ${GRAY}(chave pública configurada)${NC}"
+    else
+        DASH_GPG_STATUS="${BRED}Não configurada${NC} ${GRAY}(gere uma chave antes de fazer backup)${NC}"
     fi
-
-    ui::header
-    echo -e "${BOLD}📱 WHATSAPP BACKUP MANAGER (OpenGPG + GFS Strategy)${NC}"
-    echo -e "   🔐 Chave GPG: ${gpg_status}"
-    ui::status_bar "$local_count" "$cloud_status"
 }
 
-ctrl::list_all() {
-    local return_mode=$1
-    [ "$return_mode" != "quiet" ] && ui::header && ui::info "Consultando Backups Locais e S3..."
+ctrl::render_dashboard() {
+    ui::header "Gerenciador de Backups & Restauração"
+    ui::dashboard_card "$DASH_LOCAL_COUNT" "$DASH_LATEST" "$DASH_CLOUD_STATUS" "$DASH_GPG_STATUS"
+}
 
-    declare -A map_files
+ctrl::load_inventory() {
+    ui::header "Consultando Backups..."
+    ui::info "Carregando backups locais e da nuvem..."
+
     declare -A map_size
     declare -A map_origin
+    declare -A map_exists
 
-    if [ -d "$BACKUP_DIR" ]; then
-        while read -r f; do
-            [ -z "$f" ] && continue
-            rel_path="${f#$BACKUP_DIR/}"
-            map_files["$rel_path"]="$rel_path"
-            map_size["$rel_path"]=$(du -h "$f" | cut -f1)
-            map_origin["$rel_path"]="${YELLOW}🏠 Local${NC}"
-        done < <(find "$BACKUP_DIR" -type f \( -name "*.gpg" -o -name "*.enc" -o -name "*.sqlite.gz*" \) | sort -r)
-    fi
+    INV_PATHS=()
+    INV_ORIGINS=()
+    INV_SIZES=()
+
+    local rel_path size_bytes size_fmt
+    while IFS= read -r rel_path; do
+        [ -z "$rel_path" ] && continue
+        map_exists["$rel_path"]=1
+        map_size["$rel_path"]=$(local::file_size "$BACKUP_DIR/$rel_path")
+        map_origin["$rel_path"]="local"
+    done < <(local::list_files)
 
     local health_raw
     health_raw=$(cloud::check_health)
     if [[ "$health_raw" == online* ]]; then
         while read -r rel_path size_bytes; do
             [ -z "$rel_path" ] && continue
-
-            local size_fmt
-            size_fmt=$(numfmt --to=iec --suffix=B "$size_bytes" 2>/dev/null || echo "$size_bytes")
-
-            if [ -n "${map_files[$rel_path]}" ]; then
-                map_origin["$rel_path"]="${GREEN}✅ Synced${NC}"
+            size_fmt=$(numfmt --to=iec --suffix=B "$size_bytes" 2>/dev/null || echo "${size_bytes}B")
+            if [ -n "${map_exists[$rel_path]:-}" ]; then
+                map_origin["$rel_path"]="synced"
             else
-                map_files["$rel_path"]="$rel_path"
+                map_exists["$rel_path"]=1
                 map_size["$rel_path"]="$size_fmt"
-                map_origin["$rel_path"]="${BLUE}☁️  S3 Only${NC}"
+                map_origin["$rel_path"]="cloud"
             fi
         done < <(cloud::list_files)
     fi
 
-    if [ "$return_mode" != "quiet" ]; then ui::header; fi
-    ui::print_table_header
-
-    local sorted_keys=()
+    local k
     while IFS= read -r k; do
-        [ -n "$k" ] && sorted_keys+=("$k")
-    done < <(for k in "${!map_files[@]}"; do echo "$k"; done | sort -r)
-
-    local i=1
-    for key in "${sorted_keys[@]}"; do
-        ui::print_table_row "$i." "$key" "${map_origin[$key]}" "${map_size[$key]}"
-        ((i++))
-    done
-
-    if [ ${#sorted_keys[@]} -eq 0 ]; then
-        ui::warn "Nenhum backup encontrado."
-    fi
-
-    echo ""
-    if [ "$return_mode" != "quiet" ]; then ui::wait; fi
+        [ -z "$k" ] && continue
+        INV_PATHS+=("$k")
+        INV_ORIGINS+=("${map_origin[$k]}")
+        INV_SIZES+=("${map_size[$k]}")
+    done < <(for k in "${!map_exists[@]}"; do echo "$k"; done | sort -r)
 }
 
-ctrl::create_backup() {
-    ui::header
-    echo -e "${BOLD}🚀 CRIAR NOVO BACKUP${NC}"
-    echo -e "Escolha a estratégia do backup:"
-    echo -e "  [1] Automático GFS (Daily + Weekly se domingo + Monthly se dia 1)"
-    echo -e "  [2] Forçar Tier DAILY (Son)"
-    echo -e "  [3] Forçar Tier WEEKLY (Father)"
-    echo -e "  [4] Forçar Tier MONTHLY (Grandfather)"
-    echo -e "  [5] Forçar Tier YEARLY (Great-Grandfather)"
-    echo -e "  [6] Forçar TODOS os Tiers simultaneamente"
-    echo -e "  [0] Voltar"
+ctrl::populate_picker() {
+    local filter="${1:-all}"
+    PICKER_PATHS=()
+    PICKER_ORIGINS=()
+    PICKER_SIZES=()
+
+    local i
+    for ((i = 0; i < ${#INV_PATHS[@]}; i++)); do
+        if [ "$filter" = "all" ] || [ "${INV_ORIGINS[$i]}" = "$filter" ]; then
+            PICKER_PATHS+=("${INV_PATHS[$i]}")
+            PICKER_ORIGINS+=("${INV_ORIGINS[$i]}")
+            PICKER_SIZES+=("${INV_SIZES[$i]}")
+        fi
+    done
+}
+
+ctrl::run_backup() {
+    local tier_flag="$1"
+    shift
+    local extra_args=("$@")
+
+    ui::header "Criando Backup"
+    ui::step "Verificando serviço de backup..."
+    common::docker_compose up -d "$CONTAINER_BACKUP" >/dev/null 2>&1 || true
+
     echo ""
-    read -p "> " opt
-
-    local tier_flag="auto"
-    case $opt in
-        1) tier_flag="auto" ;;
-        2) tier_flag="daily" ;;
-        3) tier_flag="weekly" ;;
-        4) tier_flag="monthly" ;;
-        5) tier_flag="yearly" ;;
-        6) tier_flag="all" ;;
-        0) return ;;
-        *) ui::error "Opção inválida"; sleep 1; return ;;
-    esac
-
-    ui::info "Iniciando container de backup se necessário..."
-    docker compose up -d "$CONTAINER_BACKUP" 2>/dev/null
-
-    ui::info "Disparando backup no container (Tier: $tier_flag)..."
-    if docker compose exec "$CONTAINER_BACKUP" /usr/local/bin/backup.sh --tier="$tier_flag"; then
-        ui::success "Backup OpenGPG (GFS: $tier_flag) gerado e enviado com sucesso!"
+    ui::step "Executando backup agora..."
+    echo ""
+    if common::docker_compose exec "$CONTAINER_BACKUP" /usr/local/bin/backup.sh --tier="$tier_flag" "${extra_args[@]}"; then
+        echo ""
+        ui::success "Backup concluído com sucesso!"
     else
-        ui::error "Falha na execução do backup. Verifique: docker compose logs $CONTAINER_BACKUP"
+        echo ""
+        ui::error "O backup terminou com falhas ou avisos."
+        ui::info "Consulte os logs com: ${WHITE}docker compose logs ${CONTAINER_BACKUP}${NC}"
     fi
     ui::wait
+}
+
+ctrl::backup_menu() {
+    local items=(
+        "Backup completo|Salva neste servidor e envia para a nuvem"
+        "Backup rápido local|Salva apenas neste servidor (sem nuvem)"
+        "Escolher frequência|Forçar cópia diária, semanal, mensal ou anual"
+        "Voltar|Retornar ao menu principal"
+    )
+
+    if ! ui::menu "" "Criar Novo Backup" "${items[@]}"; then
+        return
+    fi
+
+    case "$UI_MENU_RESULT" in
+        0) ctrl::run_backup "auto" ;;
+        1) ctrl::run_backup "daily" --local-only ;;
+        2) ctrl::backup_advanced_menu ;;
+        3) return ;;
+    esac
+}
+
+ctrl::backup_advanced_menu() {
+    local items=(
+        "Diário|Salva na pasta de backups diários"
+        "Semanal|Salva na pasta de backups semanais"
+        "Mensal|Salva na pasta de backups mensais"
+        "Anual|Salva na pasta de backups anuais"
+        "Todas as frequências|Salva uma cópia em cada categoria"
+        "Voltar|Retornar ao menu anterior"
+    )
+
+    if ! ui::menu "" "Frequência do Backup" "${items[@]}"; then
+        return
+    fi
+
+    case "$UI_MENU_RESULT" in
+        0) ctrl::run_backup "daily" ;;
+        1) ctrl::run_backup "weekly" ;;
+        2) ctrl::run_backup "monthly" ;;
+        3) ctrl::run_backup "yearly" ;;
+        4) ctrl::run_backup "all" ;;
+        5) return ;;
+    esac
 }
 
 ctrl::restore_flow() {
-    ctrl::list_all "quiet"
-    echo -e "${YELLOW}----------------------------------------------------------------------------------------------${NC}"
-    echo -e "Digite o caminho relativo do arquivo para restaurar (ex: daily/whatsapp-backup-...):"
-    read -p "> " fname
+    ctrl::load_inventory
+    ctrl::populate_picker "all"
 
-    [ -z "$fname" ] && return
-
-    if [ ! -f "$BACKUP_DIR/$fname" ]; then
-        ui::info "Arquivo não encontrado localmente. Baixando do S3..."
-
-        if cloud::download_file "$fname" "$BACKUP_DIR"; then
-            ui::success "Download do S3 concluído com sucesso."
-        else
-            ui::error "Erro ao baixar arquivo do S3."
-            ui::wait; return
-        fi
+    if [ ${#PICKER_PATHS[@]} -eq 0 ]; then
+        ui::header "Restaurar Backup"
+        ui::warn "Nenhum backup encontrado (nem local, nem na nuvem)."
+        ui::info "Crie um backup primeiro pelo menu principal."
+        ui::wait
+        return
     fi
 
-    ./restore.sh "$fname"
+    if ! ui::pick_backup "Restaurar Backup" "Mais recente no topo • Cópias locais restauram mais rápido"; then
+        return
+    fi
+
+    local chosen_path="${PICKER_PATHS[$UI_PICK_INDEX]}"
+    local chosen_origin="${PICKER_ORIGINS[$UI_PICK_INDEX]}"
+
+    if [ "$chosen_origin" = "local" ] || [ "$chosen_origin" = "synced" ]; then
+        "$BASE_DIR/restore.sh" --source=local "$chosen_path"
+    else
+        "$BASE_DIR/restore.sh" --source=cloud "$chosen_path"
+    fi
+
     ui::wait
 }
 
-ctrl::generate_keys() {
-    ui::header
-    ./generate-gpg-keys.sh
+ctrl::browse_backups() {
+    ctrl::load_inventory
+    ctrl::populate_picker "all"
+
+    if [ ${#PICKER_PATHS[@]} -eq 0 ]; then
+        ui::header "Backups Disponíveis"
+        ui::warn "Nenhum backup encontrado ainda."
+        ui::wait
+        return
+    fi
+
+    while true; do
+        if ! ui::pick_backup "Backups Disponíveis" "Selecione um backup para ver ações"; then
+            return
+        fi
+
+        local chosen_path="${PICKER_PATHS[$UI_PICK_INDEX]}"
+        local chosen_origin="${PICKER_ORIGINS[$UI_PICK_INDEX]}"
+        local chosen_size="${PICKER_SIZES[$UI_PICK_INDEX]}"
+        local meta fdate ftier
+        meta=$(ui::format_backup_meta "$chosen_path")
+        IFS='|' read -r fdate ftier <<< "$meta"
+
+        local actions=()
+        actions+=("Restaurar este backup|Recupera o banco de dados a partir desta cópia")
+        if [ "$chosen_origin" = "cloud" ]; then
+            actions+=("Baixar para este servidor|Salva localmente para restauração rápida futura")
+        elif [ "$chosen_origin" = "local" ]; then
+            actions+=("Enviar para a nuvem|Faz upload desta cópia para o S3")
+        fi
+        actions+=("Voltar para a lista|Escolher outro backup")
+
+        ctrl::_render_selected_header() {
+            ui::header "Ações do Backup"
+            ui::box_start "Detalhes" "$GRAY"
+            ui::box_line "${GRAY}Data:${NC}    ${WHITE}${fdate}${NC}  ${GRAY}(${ftier} • ${chosen_size})${NC}"
+            ui::box_line "${GRAY}Arquivo:${NC} ${DIM}${chosen_path}${NC}"
+            ui::box_end "$GRAY"
+            echo ""
+        }
+
+        if ! ui::menu "ctrl::_render_selected_header" "O que deseja fazer?" "${actions[@]}"; then
+            continue
+        fi
+
+        if [ "$UI_MENU_RESULT" -eq 0 ]; then
+            if [ "$chosen_origin" = "cloud" ]; then
+                "$BASE_DIR/restore.sh" --source=cloud "$chosen_path"
+            else
+                "$BASE_DIR/restore.sh" --source=local "$chosen_path"
+            fi
+            ui::wait
+            return
+        elif [ "$UI_MENU_RESULT" -eq 1 ] && [ "$chosen_origin" = "cloud" ]; then
+            ui::header "Baixando da Nuvem"
+            ui::step "Baixando ${WHITE}${chosen_path}${NC}..."
+            if cloud::download_file "$chosen_path" "$BACKUP_DIR"; then
+                ui::success "Backup salvo localmente! Futuras restaurações serão imediatas."
+                ctrl::load_inventory
+                ctrl::populate_picker "all"
+            else
+                ui::error "Não foi possível baixar o arquivo da nuvem."
+            fi
+            ui::wait
+        elif [ "$UI_MENU_RESULT" -eq 1 ] && [ "$chosen_origin" = "local" ]; then
+            ui::header "Enviando para a Nuvem"
+            ui::step "Enviando ${WHITE}${chosen_path}${NC} para o S3..."
+            if cloud::upload_file "$BACKUP_DIR/$chosen_path" "$chosen_path"; then
+                ui::success "Enviado para a nuvem com sucesso!"
+                ctrl::load_inventory
+                ctrl::populate_picker "all"
+            else
+                ui::error "Falha ao enviar para a nuvem. Verifique a conexão S3."
+            fi
+            ui::wait
+        fi
+    done
+}
+
+ctrl::sync_menu() {
+    while true; do
+        local items=(
+            "Baixar da nuvem para cá|Mantém cópia local para restauração rápida"
+            "Enviar backup local à nuvem|Envia uma cópia específica para o S3"
+            "Enviar todos os pendentes|Sincroniza tudo que está apenas neste servidor"
+            "Voltar|Retornar ao menu principal"
+        )
+
+        if ! ui::menu "" "Sincronizar Local ↔ Nuvem" "${items[@]}"; then
+            return
+        fi
+
+        case "$UI_MENU_RESULT" in
+            0)
+                ctrl::load_inventory
+                ctrl::populate_picker "cloud"
+                if [ ${#PICKER_PATHS[@]} -eq 0 ]; then
+                    ui::header "Baixar da Nuvem"
+                    ui::info "Todos os backups da nuvem já estão disponíveis localmente."
+                    ui::wait
+                    continue
+                fi
+                if ui::pick_backup "Baixar da Nuvem" "Escolha o backup para salvar neste servidor"; then
+                    local fname="${PICKER_PATHS[$UI_PICK_INDEX]}"
+                    ui::header "Baixando da Nuvem"
+                    ui::step "Baixando ${WHITE}${fname}${NC}..."
+                    if cloud::download_file "$fname" "$BACKUP_DIR"; then
+                        ui::success "Salvo localmente! Pronto para restauração rápida."
+                    else
+                        ui::error "Não foi possível baixar ${fname} da nuvem."
+                    fi
+                    ui::wait
+                fi
+                ;;
+            1)
+                ctrl::load_inventory
+                ctrl::populate_picker "local"
+                if [ ${#PICKER_PATHS[@]} -eq 0 ]; then
+                    ui::header "Enviar para a Nuvem"
+                    ui::info "Todos os backups locais já estão sincronizados na nuvem."
+                    ui::wait
+                    continue
+                fi
+                if ui::pick_backup "Enviar para a Nuvem" "Escolha o backup local para enviar ao S3"; then
+                    local fname="${PICKER_PATHS[$UI_PICK_INDEX]}"
+                    ui::header "Enviando para a Nuvem"
+                    ui::step "Enviando ${WHITE}${fname}${NC}..."
+                    if cloud::upload_file "$BACKUP_DIR/$fname" "$fname"; then
+                        ui::success "Enviado com sucesso para a nuvem!"
+                    else
+                        ui::error "Falha ao enviar ${fname} para a nuvem."
+                    fi
+                    ui::wait
+                fi
+                ;;
+            2)
+                ctrl::load_inventory
+                ctrl::populate_picker "local"
+                ui::header "Sincronização em Lote"
+                if [ ${#PICKER_PATHS[@]} -eq 0 ]; then
+                    ui::success "Tudo em dia! Nenhum backup local pendente de envio."
+                    ui::wait
+                    continue
+                fi
+                ui::info "Encontrados ${WHITE}${#PICKER_PATHS[@]}${NC} backup(s) apenas locais."
+                echo ""
+                if ui::confirm "Deseja enviar todos para a nuvem agora?" true; then
+                    echo ""
+                    local uploaded=0 failed=0 fname
+                    for fname in "${PICKER_PATHS[@]}"; do
+                        ui::step "Enviando ${fname}..."
+                        if cloud::upload_file "$BACKUP_DIR/$fname" "$fname"; then
+                            ((uploaded++))
+                        else
+                            ui::error "Falha ao enviar ${fname}"
+                            ((failed++))
+                        fi
+                    done
+                    echo ""
+                    ui::success "Concluído: ${uploaded} enviado(s), ${failed} falha(s)."
+                fi
+                ui::wait
+                ;;
+            3) return ;;
+        esac
+    done
+}
+
+ctrl::security_key() {
+    ui::header "Chave de Segurança"
+    "$BASE_DIR/generate-gpg-keys.sh"
     ui::wait
 }
 
+# Main loop
 while true; do
-    ctrl::dashboard
-    echo -e "${BOLD}MENU PRINCIPAL${NC}"
-    echo -e "  [1] 🚀 Novo Backup (GFS / OpenGPG)"
-    echo -e "  [2] ♻️  Restaurar Backup"
-    echo -e "  [3] 📂 Listar Backups (Local & Nuvem)"
-    echo -e "  [4] 🔐 Gerar Chaves OpenGPG (RSA 4096)"
-    echo -e "  [0] 🚪 Sair"
-    echo ""
-    read -p "> " choice
+    ctrl::refresh_dashboard
 
-    case $choice in
-        1) ctrl::create_backup ;;
-        2) ctrl::restore_flow ;;
-        3) ctrl::list_all ;;
-        4) ctrl::generate_keys ;;
-        0) exit 0 ;;
-        *) ui::error "Opção inválida"; sleep 1 ;;
+    MAIN_ITEMS=(
+        "Fazer backup agora|Cria uma cópia segura do banco de dados"
+        "Restaurar um backup|Recupera dados usando cópia local rápida ou nuvem"
+        "Ver backups disponíveis|Explorar, baixar ou enviar cópias salvas"
+        "Sincronizar com a nuvem|Baixar para acesso rápido ou enviar pendentes"
+        "Chave de segurança|Gerar ou substituir a chave de criptografia"
+        "Sair|Encerrar o gerenciador"
+    )
+
+    if ! ui::menu "ctrl::render_dashboard" "O que você deseja fazer?" "${MAIN_ITEMS[@]}"; then
+        ui::header "Até logo!"
+        exit 0
+    fi
+
+    case "$UI_MENU_RESULT" in
+        0) ctrl::backup_menu ;;
+        1) ctrl::restore_flow ;;
+        2) ctrl::browse_backups ;;
+        3) ctrl::sync_menu ;;
+        4) ctrl::security_key ;;
+        5) ui::cursor_show; exit 0 ;;
     esac
 done

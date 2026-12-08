@@ -87,6 +87,14 @@ func (s *WhatsAppService) ProcessBackgroundMessage(ctx context.Context, payload 
 		return domain.ErrSessionNotFound
 	}
 
+	if s.serializer != nil {
+		unlockFIFO, err := s.serializer.AcquireChatFIFO(ctx, payload.SessionID, payload.RemoteJID, payload.EffectivePriorityTier())
+		if err != nil {
+			return err
+		}
+		defer unlockFIFO()
+	}
+
 	var mediaData []byte
 	if payload.MediaURL != "" {
 		tempDir := ""
@@ -174,16 +182,22 @@ func (s *WhatsAppService) ExecuteBurstStepWithOpts(ctx context.Context, payload 
 		stepCtx = ctx
 	}
 
+	tier := payload.EffectivePriorityTier()
+	isFast := tier == domain.PriorityRealtime
+
 	bc := hsemService.BehavioralContext{
 		EffectivePersona:    hsemDomain.PersonaStandard,
 		PersonalSpeedFactor: 1.0,
 		BandwidthKBps:       hsemDomain.DefaultBandwidthKBps,
 	}
-	if payload.IsPriority {
+	if isFast {
 		bc.EffectivePersona = hsemDomain.PersonaRushed
 	}
 	if s.stateTracker != nil {
-		bc = s.stateTracker.Inspect(ctx, payload.SessionID, payload.RemoteJID, payload.IsPriority)
+		bc = s.stateTracker.Inspect(ctx, payload.SessionID, payload.RemoteJID, isFast)
+	}
+	if tier == domain.PriorityBulk && bc.EffectivePersona == hsemDomain.PersonaRushed {
+		bc.EffectivePersona = hsemDomain.PersonaStandard
 	}
 
 	input := hsemDomain.SimulationInput{
@@ -321,9 +335,14 @@ func (s *WhatsAppService) attenuateBurstPauses(steps []hsemDomain.ActionStep, co
 }
 
 func (s *WhatsAppService) QueueMessage(ctx context.Context, payload domain.SendMessagePayload) error {
-	routingKey := "msg.send.normal"
-	if payload.IsPriority {
+	var routingKey string
+	switch payload.EffectivePriorityTier() {
+	case domain.PriorityRealtime:
 		routingKey = "msg.send.priority"
+	case domain.PriorityInteractive:
+		routingKey = "msg.send.interactive"
+	default:
+		routingKey = "msg.send.normal"
 	}
 
 	return s.publisher.Publish(ctx, routingKey, payload)

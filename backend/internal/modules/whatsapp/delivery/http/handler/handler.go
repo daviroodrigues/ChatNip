@@ -191,6 +191,7 @@ func (h *WhatsAppHandler) handleSend(w http.ResponseWriter, r *http.Request) err
 		Text:              req.Message,
 		IsGroup:           req.IsGroup,
 		IsPriority:        req.IsPriority,
+		PriorityTier:      domain.PriorityTier(req.PriorityTier),
 		MediaURL:          req.MediaURL,
 		MediaType:         string(req.MediaType),
 		IsPTT:             req.IsPTT,
@@ -206,8 +207,11 @@ func (h *WhatsAppHandler) handleSend(w http.ResponseWriter, r *http.Request) err
 	}
 
 	queueType := "standard_lane"
-	if req.IsPriority {
+	switch payload.EffectivePriorityTier() {
+	case domain.PriorityRealtime:
 		queueType = "fast_lane"
+	case domain.PriorityInteractive:
+		queueType = "interactive_lane"
 	}
 
 	httpPlatform.JSON(w, http.StatusAccepted, map[string]string{
@@ -253,6 +257,7 @@ func (h *WhatsAppHandler) handleEditMessage(w http.ResponseWriter, r *http.Reque
 		TargetMsgID:   req.MessageID,
 		IsGroup:       req.IsGroup,
 		IsPriority:    req.IsPriority,
+		PriorityTier:  domain.PriorityTier(req.PriorityTier),
 	}
 
 	if err := h.service.QueueMessage(r.Context(), payload); err != nil {
@@ -303,6 +308,7 @@ func (h *WhatsAppHandler) handleReactionMessage(w http.ResponseWriter, r *http.R
 		TargetParticipant: req.SenderJID,
 		IsGroup:           req.IsGroup,
 		IsPriority:        req.IsPriority,
+		PriorityTier:      domain.PriorityTier(req.PriorityTier),
 	}
 
 	if err := h.service.QueueMessage(r.Context(), payload); err != nil {
@@ -352,6 +358,7 @@ func (h *WhatsAppHandler) handleRevokeMessage(w http.ResponseWriter, r *http.Req
 		TargetParticipant: req.SenderJID,
 		IsGroup:           req.IsGroup,
 		IsPriority:        req.IsPriority,
+		PriorityTier:      domain.PriorityTier(req.PriorityTier),
 	}
 
 	if err := h.service.QueueMessage(r.Context(), payload); err != nil {
@@ -1555,6 +1562,7 @@ func (h *WhatsAppHandler) handleSendChannelMessage(w http.ResponseWriter, r *htt
 		FileName:      req.FileName,
 		IsGIF:         req.IsGIF,
 		IsPriority:    req.IsPriority,
+		PriorityTier:  domain.PriorityTier(req.PriorityTier),
 	}
 
 	if err := h.service.QueueMessage(r.Context(), payload); err != nil {

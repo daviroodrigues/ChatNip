@@ -24,18 +24,25 @@ func nonNilBytes(b []byte) []byte {
 
 func (r *SQLiteMediaIngestRepository) Create(ctx context.Context, job *domain.MediaIngestJob) error {
 	query := `
-		INSERT INTO media_ingest_jobs (
+		INSERT OR IGNORE INTO media_ingest_jobs (
 			id, session_id, tenant_id, message_id, media_type, mimetype, file_name,
 			direct_path, media_key, file_enc_sha256, file_sha256, file_length,
 			local_path, media_id, event_payload, status, attempts, last_error, next_retry_at
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`
-	_, err := r.db.ExecContext(ctx, query,
+	res, err := r.db.ExecContext(ctx, query,
 		job.ID, job.SessionID, job.TenantID, job.MessageID, job.MediaType, job.Mimetype, job.FileName,
 		job.DirectPath, nonNilBytes(job.MediaKey), nonNilBytes(job.FileEncSHA256), nonNilBytes(job.FileSHA256), int64(job.FileLength),
 		job.LocalPath, job.MediaID, job.EventPayload, string(job.Status), job.Attempts, job.LastError, job.NextRetryAt.UTC(),
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	rows, err := res.RowsAffected()
+	if err == nil && rows == 0 {
+		return domain.ErrDuplicateMediaIngest
+	}
+	return nil
 }
 
 func (r *SQLiteMediaIngestRepository) UpdateState(ctx context.Context, job *domain.MediaIngestJob) error {

@@ -63,6 +63,7 @@ func NewSQLiteConnection(dbPath string) (*sql.DB, error) {
 		updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 	);
 	CREATE INDEX IF NOT EXISTS idx_media_ingest_jobs_status_retry ON media_ingest_jobs (status, next_retry_at);
+	CREATE UNIQUE INDEX IF NOT EXISTS idx_media_ingest_jobs_session_msg ON media_ingest_jobs (session_id, message_id);
 	CREATE TABLE IF NOT EXISTS hsem_session_states (
 		session_id TEXT PRIMARY KEY,
 		state_json TEXT NOT NULL,

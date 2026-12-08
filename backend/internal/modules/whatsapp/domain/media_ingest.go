@@ -2,8 +2,11 @@ package domain
 
 import (
 	"context"
+	"errors"
 	"time"
 )
+
+var ErrDuplicateMediaIngest = errors.New("duplicate media ingest job")
 
 type MediaIngestStatus string
 

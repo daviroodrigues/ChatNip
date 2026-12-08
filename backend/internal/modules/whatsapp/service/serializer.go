@@ -13,14 +13,55 @@ import (
 	"time"
 )
 
-var ErrPreempted = errors.New("standard-lane step preempted by fast-lane")
+var ErrPreempted = errors.New("standard-lane step preempted by higher-priority lane")
+
+type fifoQueue struct {
+	mu   sync.Mutex
+	tail chan struct{}
+}
+
+func (q *fifoQueue) Lock(ctx context.Context) (func(), error) {
+	myTurn := make(chan struct{})
+	q.mu.Lock()
+	prev := q.tail
+	q.tail = myTurn
+	q.mu.Unlock()
+
+	if prev != nil {
+		select {
+		case <-prev:
+		case <-ctx.Done():
+			go func() {
+				<-prev
+				close(myTurn)
+			}()
+			return nil, ctx.Err()
+		}
+	}
+
+	return func() { close(myTurn) }, nil
+}
 
 type SessionGate struct {
-	mu          sync.Mutex
-	fastPending atomic.Int32
+	mu                 sync.Mutex
+	fastPending        atomic.Int32
+	interactivePending atomic.Int32
 
-	preemptMu      sync.Mutex
-	standardCancel context.CancelCauseFunc
+	preemptMu         sync.Mutex
+	interactiveCancel context.CancelCauseFunc
+	standardCancel    context.CancelCauseFunc
+}
+
+func (g *SessionGate) RegisterInteractiveCancel(cancel context.CancelCauseFunc) {
+	g.preemptMu.Lock()
+	g.interactiveCancel = cancel
+	g.preemptMu.Unlock()
+}
+
+func (g *SessionGate) ClearInteractiveCancel() {
+	g.preemptMu.Lock()
+	g.interactiveCancel = nil
+	g.preemptMu.Unlock()
 }
 
 func (g *SessionGate) RegisterStandardCancel(cancel context.CancelCauseFunc) {
@@ -37,10 +78,23 @@ func (g *SessionGate) ClearStandardCancel() {
 
 func (g *SessionGate) triggerPreempt() {
 	g.preemptMu.Lock()
-	cancel := g.standardCancel
+	interCancel := g.interactiveCancel
+	stdCancel := g.standardCancel
 	g.preemptMu.Unlock()
-	if cancel != nil {
-		cancel(ErrPreempted)
+	if interCancel != nil {
+		interCancel(ErrPreempted)
+	}
+	if stdCancel != nil {
+		stdCancel(ErrPreempted)
+	}
+}
+
+func (g *SessionGate) triggerBulkPreempt() {
+	g.preemptMu.Lock()
+	stdCancel := g.standardCancel
+	g.preemptMu.Unlock()
+	if stdCancel != nil {
+		stdCancel(ErrPreempted)
 	}
 }
 
@@ -68,7 +122,12 @@ func (g *SessionGate) AcquireFast(ctx context.Context) error {
 	}
 }
 
-func (g *SessionGate) AcquireStandard(ctx context.Context) error {
+func (g *SessionGate) AcquireInteractive(ctx context.Context) error {
+	g.interactivePending.Add(1)
+	defer g.interactivePending.Add(-1)
+
+	g.triggerBulkPreempt()
+
 	for {
 		if g.fastPending.Load() > 0 {
 			if err := sleepWithContext(ctx, jitterDuration(GatePollMin, GatePollMax)); err != nil {
@@ -79,6 +138,29 @@ func (g *SessionGate) AcquireStandard(ctx context.Context) error {
 
 		if g.mu.TryLock() {
 			if g.fastPending.Load() > 0 {
+				g.mu.Unlock()
+				continue
+			}
+			return nil
+		}
+
+		if err := sleepWithContext(ctx, jitterDuration(GatePollMin, GatePollMax)); err != nil {
+			return err
+		}
+	}
+}
+
+func (g *SessionGate) AcquireStandard(ctx context.Context) error {
+	for {
+		if g.fastPending.Load() > 0 || g.interactivePending.Load() > 0 {
+			if err := sleepWithContext(ctx, jitterDuration(GatePollMin, GatePollMax)); err != nil {
+				return err
+			}
+			continue
+		}
+
+		if g.mu.TryLock() {
+			if g.fastPending.Load() > 0 || g.interactivePending.Load() > 0 {
 				g.mu.Unlock()
 				continue
 			}
@@ -127,21 +209,23 @@ type SessionJob struct {
 	MediaData    []byte
 	Result       chan error
 	IsFast       bool
+	Tier         domain.PriorityTier
 	Acknowledger domain.Acknowledger
 }
 
 type SessionWorker struct {
-	ID             string
-	FastQueue      chan SessionJob
-	StandardQueue  chan SessionJob
-	stashedJob     *SessionJob
-	LastChatJID    string
-	LastAction     time.Time
-	FastLaneStreak int
-	Quit           chan struct{}
-	ctx            context.Context
-	cancel         context.CancelFunc
-	stopOnce       sync.Once
+	ID               string
+	FastQueue        chan SessionJob
+	InteractiveQueue chan SessionJob
+	StandardQueue    chan SessionJob
+	stashedJob       *SessionJob
+	LastChatJID      string
+	LastAction       time.Time
+	FastLaneStreak   int
+	Quit             chan struct{}
+	ctx              context.Context
+	cancel           context.CancelFunc
+	stopOnce         sync.Once
 }
 
 func (w *SessionWorker) Stop() {
@@ -156,14 +240,28 @@ func (w *SessionWorker) Stop() {
 }
 
 type SessionSerializer struct {
-	workers sync.Map
-	gates   sync.Map
-	service *WhatsAppService
-	mu      sync.Mutex
+	workers   sync.Map
+	gates     sync.Map
+	chatFIFOs sync.Map
+	service   *WhatsAppService
+	mu        sync.Mutex
 }
 
 func NewSessionSerializer(svc *WhatsAppService) *SessionSerializer {
 	return &SessionSerializer{service: svc}
+}
+
+func (s *SessionSerializer) AcquireChatFIFO(ctx context.Context, sessionID, remoteJID string, tier domain.PriorityTier) (func(), error) {
+	if sessionID == "" || remoteJID == "" {
+		return func() {}, nil
+	}
+	key := sessionID + "|" + remoteJID + "|" + string(tier)
+	val, ok := s.chatFIFOs.Load(key)
+	if !ok {
+		q := &fifoQueue{}
+		val, _ = s.chatFIFOs.LoadOrStore(key, q)
+	}
+	return val.(*fifoQueue).Lock(ctx)
 }
 
 func (s *SessionSerializer) CancelSession(sessionID string) {
@@ -203,7 +301,8 @@ func (s *SessionSerializer) getOrCreateGate(sessionID string) *SessionGate {
 }
 
 func (s *SessionSerializer) Enqueue(ctx context.Context, payload domain.SendMessagePayload, mediaData []byte, ack domain.Acknowledger) error {
-	if payload.IsPriority {
+	tier := payload.EffectivePriorityTier()
+	if tier == domain.PriorityRealtime {
 		return s.executeFast(ctx, payload, mediaData, ack)
 	}
 
@@ -215,11 +314,17 @@ func (s *SessionSerializer) Enqueue(ctx context.Context, payload domain.SendMess
 		MediaData:    mediaData,
 		Result:       resultChan,
 		IsFast:       false,
+		Tier:         tier,
 		Acknowledger: ack,
 	}
 
+	targetQueue := worker.StandardQueue
+	if tier == domain.PriorityInteractive {
+		targetQueue = worker.InteractiveQueue
+	}
+
 	select {
-	case worker.StandardQueue <- job:
+	case targetQueue <- job:
 		select {
 		case err := <-resultChan:
 			return err
@@ -236,6 +341,8 @@ func (s *SessionSerializer) executeFast(ctx context.Context, payload domain.Send
 	if err := gate.AcquireFast(ctx); err != nil {
 		return err
 	}
+
+	s.publishSending(ctx, payload)
 
 	wasOffline := false
 	if s.service != nil && s.service.stateTracker != nil {
@@ -256,6 +363,26 @@ func (s *SessionSerializer) executeFast(ctx context.Context, payload domain.Send
 			Msg("Failed to execute fast-lane step")
 	}
 	return err
+}
+
+func (s *SessionSerializer) publishSending(ctx context.Context, payload domain.SendMessagePayload) {
+	if payload.CorrelationID == "" || s.service == nil || s.service.publisher == nil {
+		return
+	}
+	evt := domain.MessageSendingEvent{
+		SchemaVersion: domain.QueueSchemaVersion,
+		EventType:     "message.sending",
+		CorrelationID: payload.CorrelationID,
+		Timestamp:     time.Now().UTC(),
+		Data: domain.MessageSendingData{
+			SessionID: payload.SessionID,
+			JID:       payload.RemoteJID,
+			Status:    "SENDING",
+		},
+	}
+	if pubErr := s.service.publisher.Publish(ctx, "whatsapp.message.sending", evt); pubErr != nil {
+		s.service.logger.Error().Err(pubErr).Msg("Failed to publish message.sending event")
+	}
 }
 
 func (s *SessionSerializer) publishSentAndAck(ctx context.Context, payload domain.SendMessagePayload, msgID string, ack domain.Acknowledger) {
@@ -293,12 +420,13 @@ func (s *SessionSerializer) getOrCreateWorker(sessionID string) *SessionWorker {
 
 	workerCtx, workerCancel := context.WithCancel(context.Background())
 	worker := &SessionWorker{
-		ID:            sessionID,
-		FastQueue:     make(chan SessionJob, 50),
-		StandardQueue: make(chan SessionJob, 100),
-		Quit:          make(chan struct{}),
-		ctx:           workerCtx,
-		cancel:        workerCancel,
+		ID:               sessionID,
+		FastQueue:        make(chan SessionJob, 50),
+		InteractiveQueue: make(chan SessionJob, 100),
+		StandardQueue:    make(chan SessionJob, 100),
+		Quit:             make(chan struct{}),
+		ctx:              workerCtx,
+		cancel:           workerCancel,
 	}
 
 	if s.service != nil && s.service.stateTracker != nil {
@@ -391,6 +519,13 @@ func (s *SessionSerializer) pickNextJob(w *SessionWorker, idleTimer *time.Timer)
 		}
 	}
 
+	if w.InteractiveQueue != nil {
+		if job, ok := tryRead(w.InteractiveQueue); ok {
+			w.FastLaneStreak = 0
+			return job, true
+		}
+	}
+
 	if job, ok := tryRead(w.StandardQueue); ok {
 		w.FastLaneStreak = 0
 		return job, true
@@ -406,6 +541,9 @@ func (s *SessionSerializer) pickNextJob(w *SessionWorker, idleTimer *time.Timer)
 	select {
 	case job := <-w.FastQueue:
 		w.FastLaneStreak++
+		return job, true
+	case job := <-w.InteractiveQueue:
+		w.FastLaneStreak = 0
 		return job, true
 	case job := <-w.StandardQueue:
 		w.FastLaneStreak = 0
@@ -424,6 +562,8 @@ func (s *SessionSerializer) collectBatch(w *SessionWorker, firstJob SessionJob) 
 	var sourceQueue chan SessionJob
 	if firstJob.IsFast {
 		sourceQueue = w.FastQueue
+	} else if firstJob.Tier == domain.PriorityInteractive && w.InteractiveQueue != nil {
+		sourceQueue = w.InteractiveQueue
 	} else {
 		sourceQueue = w.StandardQueue
 	}
@@ -531,19 +671,36 @@ func (s *SessionSerializer) processBatch(w *SessionWorker, batch []SessionJob) {
 
 		var msgID string
 		var err error
+		isInteractive := job.Tier == domain.PriorityInteractive
 		for {
-			if acqErr := gate.AcquireStandard(workerCtx); acqErr != nil {
+			var acqErr error
+			if isInteractive {
+				acqErr = gate.AcquireInteractive(workerCtx)
+			} else {
+				acqErr = gate.AcquireStandard(workerCtx)
+			}
+			if acqErr != nil {
 				err = acqErr
 				break
 			}
 
+			s.publishSending(workerCtx, job.Payload)
+
 			stepCtx, stepCancel := context.WithCancelCause(workerCtx)
-			gate.RegisterStandardCancel(stepCancel)
+			if isInteractive {
+				gate.RegisterInteractiveCancel(stepCancel)
+			} else {
+				gate.RegisterStandardCancel(stepCancel)
+			}
 			opts.StepCtx = stepCtx
 
 			msgID, err = s.service.ExecuteBurstStepWithOpts(workerCtx, job.Payload, job.MediaData, opts)
 
-			gate.ClearStandardCancel()
+			if isInteractive {
+				gate.ClearInteractiveCancel()
+			} else {
+				gate.ClearStandardCancel()
+			}
 			stepCancel(nil)
 			gate.Release()
 
@@ -555,6 +712,10 @@ func (s *SessionSerializer) processBatch(w *SessionWorker, batch []SessionJob) {
 				continue
 			}
 			break
+		}
+
+		if err == nil && job.Tier == domain.PriorityBulk && isLast {
+			_ = sleepWithContext(workerCtx, jitterDuration(1200*time.Millisecond, 2800*time.Millisecond))
 		}
 
 		if job.Acknowledger != nil {

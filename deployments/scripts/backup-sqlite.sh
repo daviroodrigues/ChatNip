@@ -3,24 +3,24 @@ set -e
 
 BACKUP_DIR="${BACKUP_DIR:-/backups}"
 DATA_DIR="${DATA_DIR:-/data}"
-DB_FILE="/data/whatsapp.db"
-S3_BUCKET="$AWS_S3_BUCKET"
+DB_FILE="${CHATNIP_DB_PATH:-/data/whatsapp.db}"
+S3_BUCKET="${AWS_S3_BUCKET:-}"
 
-export AWS_ACCESS_KEY_ID="$AWS_ACCESS_KEY_ID"
-export AWS_SECRET_ACCESS_KEY="$AWS_SECRET_ACCESS_KEY"
-export AWS_REGION="$AWS_REGION"
-AWS_ENDPOINT_URL="$AWS_ENDPOINT_URL"
+export AWS_ACCESS_KEY_ID="${AWS_ACCESS_KEY_ID:-}"
+export AWS_SECRET_ACCESS_KEY="${AWS_SECRET_ACCESS_KEY:-}"
+export AWS_REGION="${AWS_REGION:-us-east-1}"
+AWS_ENDPOINT_URL="${AWS_ENDPOINT_URL:-}"
 
-RETENTION_DAILY="$BACKUP_RETENTION_DAILY"
-RETENTION_WEEKLY="$BACKUP_RETENTION_WEEKLY"
-RETENTION_MONTHLY="$BACKUP_RETENTION_MONTHLY"
-RETENTION_YEARLY="$BACKUP_RETENTION_YEARLY"
+RETENTION_DAILY="${BACKUP_RETENTION_DAILY:-7}"
+RETENTION_WEEKLY="${BACKUP_RETENTION_WEEKLY:-4}"
+RETENTION_MONTHLY="${BACKUP_RETENTION_MONTHLY:-12}"
+RETENTION_YEARLY="${BACKUP_RETENTION_YEARLY:-3}"
 
-WEEKLY_BACKUP_DOW="$BACKUP_WEEKLY_DOW"
-MONTHLY_BACKUP_DOM="$BACKUP_MONTHLY_DOM"
+WEEKLY_BACKUP_DOW="${BACKUP_WEEKLY_DOW:-7}"
+MONTHLY_BACKUP_DOM="${BACKUP_MONTHLY_DOM:-01}"
 
-GPG_PUBLIC_KEY_PATH="$BACKUP_GPG_PUBLIC_KEY_PATH"
-GPG_RECIPIENT=""
+GPG_PUBLIC_KEY_PATH="${BACKUP_GPG_PUBLIC_KEY_PATH:-/keys/backup-public.asc}"
+GPG_RECIPIENT="${GPG_RECIPIENT:-}"
 
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
@@ -34,6 +34,8 @@ log() {
 }
 
 SELECTED_TIER="auto"
+LOCAL_ONLY=false
+
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --tier)
@@ -44,13 +46,17 @@ while [[ $# -gt 0 ]]; do
             SELECTED_TIER="${1#*=}"
             shift
             ;;
+        --local-only)
+            LOCAL_ONLY=true
+            shift
+            ;;
         *)
             shift
             ;;
     esac
 done
 
-if [ -n "$BACKUP_TIER" ]; then
+if [ -n "${BACKUP_TIER:-}" ]; then
     SELECTED_TIER="$BACKUP_TIER"
 fi
 
@@ -68,7 +74,7 @@ log "${CYAN}🔑 Configuring OpenGPG Public Key...${NC}"
 if [ -f "$GPG_PUBLIC_KEY_PATH" ]; then
     log "Importing public key from $GPG_PUBLIC_KEY_PATH"
     gpg --batch --quiet --import "$GPG_PUBLIC_KEY_PATH" 2>/dev/null || true
-elif [ -n "$GPG_PUBLIC_KEY" ]; then
+elif [ -n "${GPG_PUBLIC_KEY:-}" ]; then
     log "Importing public key from GPG_PUBLIC_KEY environment variable"
     echo "$GPG_PUBLIC_KEY" | gpg --batch --quiet --import 2>/dev/null || true
 fi
@@ -145,16 +151,16 @@ case "$SELECTED_TIER" in
         ;;
     auto|*)
         TARGET_TIERS+=("daily")
-        
+
         if [ "$CURRENT_DOW" -eq "$WEEKLY_BACKUP_DOW" ]; then
             TARGET_TIERS+=("weekly")
         fi
-        
-        if [ "$CURRENT_DOM" == "$MONTHLY_BACKUP_DOM" ]; then
+
+        if [ "$CURRENT_DOM" = "$MONTHLY_BACKUP_DOM" ]; then
             TARGET_TIERS+=("monthly")
         fi
-        
-        if [ "$CURRENT_MONTH" == "01" ] && [ "$CURRENT_DOM" == "01" ]; then
+
+        if [ "$CURRENT_MONTH" = "01" ] && [ "$CURRENT_DOM" = "01" ]; then
             TARGET_TIERS+=("yearly")
         fi
         ;;
@@ -162,14 +168,22 @@ esac
 
 log "${CYAN}🎯 Selected GFS Tier(s): ${BOLD}${TARGET_TIERS[*]}${NC}"
 
-AWS_ARGS=""
+AWS_ARGS=()
 if [ -n "$AWS_ENDPOINT_URL" ]; then
-    AWS_ARGS="--endpoint-url $AWS_ENDPOINT_URL"
+    AWS_ARGS=(--endpoint-url "$AWS_ENDPOINT_URL")
 fi
 
-if [ -n "$S3_BUCKET" ]; then
-    aws $AWS_ARGS s3 ls "s3://${S3_BUCKET}" >/dev/null 2>&1 || aws $AWS_ARGS s3 mb "s3://${S3_BUCKET}" 2>/dev/null || true
+SHOULD_UPLOAD=false
+if [ "$LOCAL_ONLY" = false ] && [ -n "$S3_BUCKET" ]; then
+    SHOULD_UPLOAD=true
+    aws "${AWS_ARGS[@]}" s3 ls "s3://${S3_BUCKET}" >/dev/null 2>&1 || aws "${AWS_ARGS[@]}" s3 mb "s3://${S3_BUCKET}" 2>/dev/null || true
+elif [ "$LOCAL_ONLY" = true ]; then
+    log "${CYAN}🏠 Local-only mode enabled. Skipping S3 upload.${NC}"
+else
+    log "${YELLOW}ℹ️  AWS_S3_BUCKET not set. Saving backups locally only.${NC}"
 fi
+
+UPLOAD_FAILED=false
 
 for tier in "${TARGET_TIERS[@]}"; do
     case "$tier" in
@@ -193,14 +207,16 @@ for tier in "${TARGET_TIERS[@]}"; do
 
     log "${YELLOW}💾 Saving locally to [$tier]: $LOCAL_DEST${NC}"
     cp "$TEMP_GPG" "$LOCAL_DEST"
+    log "${GREEN}✅ [$tier] Saved locally (ready for fast restore).${NC}"
 
-    if [ -n "$S3_BUCKET" ]; then
+    if [ "$SHOULD_UPLOAD" = true ]; then
         S3_TARGET_URI="s3://${S3_BUCKET}/${tier}/${FILENAME}"
         log "${YELLOW}☁️  Uploading to S3: ${S3_TARGET_URI}...${NC}"
-        if aws $AWS_ARGS s3 cp "$LOCAL_DEST" "$S3_TARGET_URI" --no-progress; then
-            log "${GREEN}✅ [$tier] Uploaded successfully.${NC}"
+        if aws "${AWS_ARGS[@]}" s3 cp "$LOCAL_DEST" "$S3_TARGET_URI" --no-progress; then
+            log "${GREEN}✅ [$tier] Uploaded to S3 successfully.${NC}"
         else
-            log "${RED}❌ [$tier] Upload failed.${NC}"
+            log "${RED}❌ [$tier] S3 upload failed (local copy preserved at $LOCAL_DEST).${NC}"
+            UPLOAD_FAILED=true
         fi
     fi
 done
@@ -218,7 +234,7 @@ prune_tier_local() {
 prune_tier_s3() {
     local tier=$1
     local days=$2
-    [ -z "$S3_BUCKET" ] && return 0
+    [ "$SHOULD_UPLOAD" != true ] && return 0
     [ -z "$days" ] || [ "$days" -le 0 ] && return 0
 
     local cutoff_ts
@@ -226,13 +242,13 @@ prune_tier_s3() {
     [ -z "$cutoff_ts" ] && return 0
 
     log "${YELLOW}🧹 Checking S3 retention for $tier (older than ${days} days)...${NC}"
-    aws $AWS_ARGS s3 ls "s3://${S3_BUCKET}/${tier}/" 2>/dev/null | while read -r date_str time_str size_bytes obj_name; do
+    aws "${AWS_ARGS[@]}" s3 ls "s3://${S3_BUCKET}/${tier}/" 2>/dev/null | while read -r date_str time_str size_bytes obj_name; do
         [ -z "$obj_name" ] && continue
         local obj_ts
         obj_ts=$(date -d "${date_str} ${time_str}" +%s 2>/dev/null || true)
         if [ -n "$obj_ts" ] && [ "$obj_ts" -lt "$cutoff_ts" ]; then
             log "${YELLOW}🗑️  Deleting expired S3 object: ${tier}/${obj_name}${NC}"
-            aws $AWS_ARGS s3 rm "s3://${S3_BUCKET}/${tier}/${obj_name}" 2>/dev/null || true
+            aws "${AWS_ARGS[@]}" s3 rm "s3://${S3_BUCKET}/${tier}/${obj_name}" 2>/dev/null || true
         fi
     done
 }
@@ -252,5 +268,10 @@ prune_tier_s3 "monthly" "$MONTHLY_DAYS"
 YEARLY_DAYS=$(( RETENTION_YEARLY * 365 ))
 prune_tier_local "yearly" "$YEARLY_DAYS"
 prune_tier_s3 "yearly" "$YEARLY_DAYS"
+
+if [ "$UPLOAD_FAILED" = true ]; then
+    log "${YELLOW}⚠️  Local backup completed, but one or more S3 uploads failed!${NC}"
+    exit 1
+fi
 
 log "${GREEN}🎉 WhatsApp GFS OpenGPG backup completed successfully!${NC}"

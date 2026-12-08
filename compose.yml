@@ -62,6 +62,7 @@ services:
     container_name: chatnip-backup
     environment:
       - TZ=${TZ}
+      - CHATNIP_DB_PATH=${CHATNIP_DB_PATH:-/data/whatsapp.db}
       - BACKUP_GPG_PUBLIC_KEY_PATH=${BACKUP_GPG_PUBLIC_KEY_PATH}
       - BACKUP_RETENTION_DAILY=${BACKUP_RETENTION_DAILY}
       - BACKUP_RETENTION_WEEKLY=${BACKUP_RETENTION_WEEKLY}

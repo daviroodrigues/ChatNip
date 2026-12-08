@@ -46,7 +46,10 @@ fi
 echo -e "${GREEN}🕒 Running in Cron mode (Schedule: '${BACKUP_CRON_SCHEDULE}')...${NC}"
 touch /var/log/backup.log
 
-env | grep -E '^(AWS_|BACKUP_|GNUPGHOME|PATH|TZ)' | sed 's/^\(.*\)$/export \1/g' > /etc/backup-env.sh
+env | grep -E '^(AWS_|BACKUP_|CHATNIP_DB_PATH|GNUPGHOME|PATH|TZ)' | while IFS='=' read -r k v; do
+    escaped_v=$(printf "%s" "$v" | sed "s/'/'\\\\''/g")
+    printf "export %s='%s'\n" "$k" "$escaped_v"
+done > /etc/backup-env.sh
 chmod 600 /etc/backup-env.sh
 
 echo "$BACKUP_CRON_SCHEDULE . /etc/backup-env.sh && /usr/local/bin/backup.sh >> /var/log/backup.log 2>&1" | crontab -

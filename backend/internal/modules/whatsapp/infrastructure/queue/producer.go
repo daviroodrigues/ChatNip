@@ -30,6 +30,10 @@ func NewWhatsAppProducer(adapter *queue.RabbitMQAdapter) *WhatsAppEventProducer 
 		panic(fmt.Errorf("failed to setup queue whatsapp_fast_lane: %w", err))
 	}
 
+	if err := adapter.SetupQueue("whatsapp_interactive_lane", "msg.send.interactive", dlqArgs); err != nil {
+		panic(fmt.Errorf("failed to setup queue whatsapp_interactive_lane: %w", err))
+	}
+
 	if err := adapter.SetupQueue("whatsapp_standard_lane", "msg.send.normal", dlqArgs); err != nil {
 		panic(fmt.Errorf("failed to setup queue whatsapp_standard_lane: %w", err))
 	}

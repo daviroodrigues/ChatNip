@@ -48,15 +48,25 @@ func NewWhatsAppWorker(svc *service.WhatsAppService, adapter *queue.RabbitMQAdap
 }
 
 func (w *WhatsAppWorker) Start(ctx context.Context, queueName string, workerCount int) {
-	isFast := queueName == "whatsapp_fast_lane"
-	prefetch := 10
-	if !isFast {
-		prefetch = 1
+	switch queueName {
+	case "whatsapp_fast_lane":
+		w.StartWithTier(ctx, queueName, workerCount, 10, domain.PriorityRealtime)
+	case "whatsapp_interactive_lane":
+		w.StartWithTier(ctx, queueName, workerCount, 5, domain.PriorityInteractive)
+	default:
+		w.StartWithTier(ctx, queueName, workerCount, 1, domain.PriorityBulk)
 	}
-	w.StartWithPrefetch(ctx, queueName, workerCount, prefetch, isFast)
 }
 
 func (w *WhatsAppWorker) StartWithPrefetch(ctx context.Context, queueName string, workerCount int, prefetch int, isFastLane bool) {
+	tier := domain.PriorityBulk
+	if isFastLane {
+		tier = domain.PriorityRealtime
+	}
+	w.StartWithTier(ctx, queueName, workerCount, prefetch, tier)
+}
+
+func (w *WhatsAppWorker) StartWithTier(ctx context.Context, queueName string, workerCount int, prefetch int, tier domain.PriorityTier) {
 	msgs, err := w.adapter.ConsumeWithPrefetch(queueName, prefetch)
 	if err != nil {
 		w.logger.Fatal().Err(err).Str("queue", queueName).Msg("Failed to consume from queue")
@@ -77,14 +87,31 @@ func (w *WhatsAppWorker) StartWithPrefetch(ctx context.Context, queueName string
 		wg.Add(1)
 		go func(workerID int) {
 			defer wg.Done()
-			w.processMessages(ctx, msgs, workerID, isFastLane)
-			w.logger.Warn().Int("worker_id", workerID).Msg("Worker stopped consuming")
+			w.processMessages(ctx, msgs, workerID, tier)
+			w.logger.Warn().Int("worker_id", workerID).Str("queue", queueName).Msg("Worker stopped consuming")
 		}(i)
 	}
 
 }
 
 func decodeSendMessagePayload(body []byte, isFastLane bool) (domain.SendMessagePayload, time.Time, error) {
+	tier := domain.PriorityBulk
+	if isFastLane {
+		tier = domain.PriorityRealtime
+	}
+	return decodeSendMessagePayloadWithTier(body, tier)
+}
+
+func decodeSendMessagePayloadWithTier(body []byte, tier domain.PriorityTier) (domain.SendMessagePayload, time.Time, error) {
+	applyTier := func(p *domain.SendMessagePayload) {
+		if p.PriorityTier == "" {
+			p.PriorityTier = tier
+		}
+		if tier == domain.PriorityRealtime {
+			p.IsPriority = true
+		}
+	}
+
 	var env domain.CommandEnvelope
 	if err := json.Unmarshal(body, &env); err == nil && env.CommandType != "" && len(env.Data) > 0 {
 		var payload domain.SendMessagePayload
@@ -111,7 +138,7 @@ func decodeSendMessagePayload(body []byte, isFastLane bool) (domain.SendMessageP
 				payload.Action = "reject_call"
 			}
 		}
-		payload.IsPriority = isFastLane
+		applyTier(&payload)
 		return payload, env.Timestamp, nil
 	}
 
@@ -119,15 +146,14 @@ func decodeSendMessagePayload(body []byte, isFastLane bool) (domain.SendMessageP
 	if err := json.Unmarshal(body, &payload); err != nil {
 		return payload, time.Time{}, err
 	}
-	if isFastLane {
-		payload.IsPriority = true
-	}
+	applyTier(&payload)
 	return payload, time.Time{}, nil
 }
 
-func (w *WhatsAppWorker) processMessages(ctx context.Context, msgs <-chan amqp.Delivery, workerID int, isFastLane bool) {
+func (w *WhatsAppWorker) processMessages(ctx context.Context, msgs <-chan amqp.Delivery, workerID int, tier domain.PriorityTier) {
+	isFastLane := tier == domain.PriorityRealtime
 	for d := range msgs {
-		payload, envTimestamp, err := decodeSendMessagePayload(d.Body, isFastLane)
+		payload, envTimestamp, err := decodeSendMessagePayloadWithTier(d.Body, tier)
 		if err != nil {
 			w.logger.Error().Err(err).Msg("Invalid message body")
 			if nackErr := d.Reject(false); nackErr != nil {

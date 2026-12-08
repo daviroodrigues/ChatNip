@@ -118,4 +118,15 @@ func TestDecodeSendMessagePayload(t *testing.T) {
 			t.Fatalf("unexpected payload: %+v", payload)
 		}
 	})
+
+	t.Run("decodes interactive tier without setting IsPriority", func(t *testing.T) {
+		body := []byte(`{"correlation_id":"c2","session_id":"s1","jid":"5511888888888@s.whatsapp.net","message":"menu"}`)
+		payload, _, err := decodeSendMessagePayloadWithTier(body, domain.PriorityInteractive)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if payload.PriorityTier != domain.PriorityInteractive || payload.IsPriority {
+			t.Fatalf("unexpected interactive payload: %+v", payload)
+		}
+	})
 }

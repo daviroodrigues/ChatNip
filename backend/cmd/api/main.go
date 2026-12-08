@@ -10,6 +10,7 @@ import (
 	"chatnip/internal/kit/queue"
 	"chatnip/internal/kit/server"
 	"chatnip/internal/modules/whatsapp/delivery/http/handler"
+	"chatnip/internal/modules/whatsapp/domain"
 	"chatnip/internal/modules/whatsapp/infrastructure"
 	"chatnip/internal/modules/whatsapp/infrastructure/persistence"
 	waQueue "chatnip/internal/modules/whatsapp/infrastructure/queue"
@@ -137,8 +138,9 @@ func main() {
 
 	mediaIngestSvc.StartRetryWorker(workerCtx)
 
-	waWorker.StartWithPrefetch(workerCtx, "whatsapp_fast_lane", 15, 10, true)
-	waWorker.StartWithPrefetch(workerCtx, "whatsapp_standard_lane", 3, 1, false)
+	waWorker.StartWithTier(workerCtx, "whatsapp_fast_lane", 15, 10, domain.PriorityRealtime)
+	waWorker.StartWithTier(workerCtx, "whatsapp_interactive_lane", 10, 5, domain.PriorityInteractive)
+	waWorker.StartWithTier(workerCtx, "whatsapp_standard_lane", 10, 1, domain.PriorityBulk)
 	waWorker.StartGroupWorker(workerCtx, "whatsapp_group_create", 2)
 
 	waHandler := handler.NewWhatsAppHandler(waService, zLogger)
